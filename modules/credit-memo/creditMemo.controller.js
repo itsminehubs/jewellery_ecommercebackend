@@ -68,7 +68,7 @@ const getAllCreditMemos = asyncHandler(async (req, res) => {
     if (productIds.size > 0) {
         const products = await prisma.product.findMany({
             where: { id: { in: Array.from(productIds) } },
-            include: { metalDetails: true, diamonds: true }
+            include: { metalDetails: true, stoneDetails: true }
         });
         const productMap = {};
         products.forEach(p => productMap[p.id] = p);
@@ -97,11 +97,15 @@ const searchActiveMemos = asyncHandler(async (req, res) => {
                 { customer: { phone: term } }
             ],
             status: { in: ['active', 'partially_used'] },
-            balance: { gt: 0 }
+            balance: { gt: 0 },
+            AND: [
+                { OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] }
+            ]
         },
         include: {
             customer: { select: { name: true, phone: true, email: true } }
-        }
+        },
+        orderBy: { createdAt: 'desc' }
     });
 
     // Enrich linkedItems with product details for POS
@@ -117,7 +121,7 @@ const searchActiveMemos = asyncHandler(async (req, res) => {
     if (productIds.size > 0) {
         const products = await prisma.product.findMany({
             where: { id: { in: Array.from(productIds) } },
-            include: { metalDetails: true, diamonds: true }
+            include: { metalDetails: true, stoneDetails: true }
         });
         const productMap = {};
         products.forEach(p => productMap[p.id] = p);
@@ -359,10 +363,12 @@ const deleteCreditMemo = asyncHandler(async (req, res) => {
         return ApiResponse.error('Credit Memo not found', 404).send(res);
     }
 
-    // Temporary: Allow deletion of used credit memos for testing purposes
-    // if (Number(creditMemo.balance) !== Number(creditMemo.originalAmount)) {
-    //     return ApiResponse.error('Cannot delete: Credit Memo has already been partially or fully used.', 403).send(res);
-    // }
+    if (Number(creditMemo.balance) !== Number(creditMemo.originalAmount)) {
+        return ApiResponse.error('Cannot delete: Credit Memo has already been partially or fully used.', 403).send(res);
+    }
+    if (creditMemo.memoCategory === 'SALES_RETURN') {
+        return ApiResponse.error('Sales Return Credit Memos cannot be deleted directly; use authorized Return Cancellation.', 403).send(res);
+    }
 
     await prisma.$transaction(async (tx) => {
         if (recordTransactionPrisma) {
@@ -557,6 +563,11 @@ const verifyCombinedRedemptionOtp = asyncHandler(async (req, res) => {
 
     if (memos.length === 0) {
         return ApiResponse.error('Credit Memos not found', 404).send(res);
+    }
+
+    const customerIds = new Set(memos.map(m => m.customerId).filter(Boolean));
+    if (customerIds.size > 1) {
+        return ApiResponse.error('All selected Credit Memos must belong to the same customer for combined OTP verification.', 403).send(res);
     }
 
     const otpService = require('../../utils/otpService');
