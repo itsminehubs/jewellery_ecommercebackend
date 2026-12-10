@@ -4,7 +4,7 @@ const controller = require('./salesReturn.controller');
 const validation = require('./salesReturn.validation');
 const { authenticate } = require('../../middlewares/auth.middleware');
 const { checkAnyPermission, checkPermission } = require('../../middlewares/rbac.middleware');
-const { validate } = require('../../middlewares/validate.middleware');
+const validate = require('../../middlewares/validate.middleware');
 const { PERMISSIONS } = require('../../utils/constants');
 
 router.use(authenticate);
