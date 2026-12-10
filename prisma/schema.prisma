@@ -79,6 +79,10 @@ model User {
   billedRepairs     Repair[]  @relation("BilledRepairs")
   auditsPerformed   Audit[]   @relation("Auditor")
   expensesPerformed Expense[]
+  salesReturnsAsCustomer SalesReturn[] @relation("ReturnCustomer")
+  salesReturnsCreated    SalesReturn[] @relation("ReturnCreator")
+  salesReturnsApproved   SalesReturn[] @relation("ReturnApprover")
+  returnItemsInspected   SalesReturnItem[] @relation("ReturnInspector")
 }
 
 model Address {
@@ -191,6 +195,7 @@ model Product {
   orderItems         OrderItem[]
   purchaseOrderItems PurchaseOrderItem[]
   reviews            Review[]
+  salesReturnItems   SalesReturnItem[]
 
   @@index([sku])
   @@index([categoryId, status])
@@ -274,6 +279,8 @@ model Store {
   cashbooks Cashbook[]
   expenses  Expense[]
   repairs   Repair[]
+  salesReturnsOriginal  SalesReturn[] @relation("ReturnOriginalStore")
+  salesReturnsProcessed SalesReturn[] @relation("ReturnProcessedStore")
 }
 
 // ---------------------------------------------------------
@@ -329,9 +336,11 @@ model POSOrder {
   store             Store          @relation(fields: [storeId], references: [id])
   customer          User?          @relation("POSCustomer", fields: [customerId], references: [id])
   staff             User           @relation("POSStaff", fields: [staffId], references: [id])
-  items             POSOrderItem[]
-  invoice           Invoice?
-  schemeRedemptions Scheme[]
+  items                 POSOrderItem[]
+  invoice               Invoice?
+  schemeRedemptions     Scheme[]
+  salesReturns          SalesReturn[]          @relation("POSOrderReturns")
+  creditMemoRedemptions CreditMemoRedemption[]
 }
 
 model ImitationSale {
@@ -386,18 +395,42 @@ model GoldBarSale {
   staff       User     @relation("StaffGoldBarSales", fields: [staffId], references: [id])
 }
 model POSOrderItem {
-    id         String  @id @default(uuid())
-    posOrderId String
-    productId  String
-    quantity   Int
-    unitPrice  Decimal @db.Decimal(20, 2)
-    metalRate  Decimal? @db.Decimal(20, 2)
-    discount   Decimal @default(0) @db.Decimal(20, 2)
-  taxAmount  Decimal @default(0) @db.Decimal(20, 2)
-  totalPrice Decimal @db.Decimal(20, 2)
+  id                   String   @id @default(uuid())
+  posOrderId           String
+  productId            String
+  quantity             Int
+  unitPrice            Decimal  @db.Decimal(20, 2)
+  metalRate            Decimal? @db.Decimal(20, 2)
+  discount             Decimal  @default(0) @db.Decimal(20, 2)
+  taxAmount            Decimal  @default(0) @db.Decimal(20, 2)
+  totalPrice           Decimal  @db.Decimal(20, 2)
 
-  posOrder POSOrder @relation(fields: [posOrderId], references: [id], onDelete: Cascade)
-  product  Product  @relation(fields: [productId], references: [id])
+  // Immutable Billing Snapshot (populated at checkout, used for 7-day returns)
+  metalType            String?
+  purity               String?
+  grossWeight          Decimal  @default(0) @db.Decimal(10, 3)
+  netWeight            Decimal  @default(0) @db.Decimal(10, 3)
+  stoneWeight          Decimal  @default(0) @db.Decimal(10, 3)
+  billingMetalRate     Decimal  @default(0) @db.Decimal(20, 2)
+  metalValue           Decimal  @default(0) @db.Decimal(20, 2)
+  diamondCarat         Decimal  @default(0) @db.Decimal(10, 3)
+  diamondValue         Decimal  @default(0) @db.Decimal(20, 2)
+  otherStoneValue      Decimal  @default(0) @db.Decimal(20, 2)
+  makingCharges        Decimal  @default(0) @db.Decimal(20, 2)
+  makingDiscount       Decimal  @default(0) @db.Decimal(20, 2)
+  additionalCharges    Decimal  @default(0) @db.Decimal(20, 2)
+  invoiceDiscountShare Decimal  @default(0) @db.Decimal(20, 2)
+  gstRate              Decimal  @default(3) @db.Decimal(5, 2)
+  pricingSnapshot      Json?
+
+  // Cumulative Return Tracking
+  returnedQty          Int      @default(0)
+  returnedWeight       Decimal  @default(0) @db.Decimal(10, 3)
+  returnedDiamondCarat Decimal  @default(0) @db.Decimal(10, 3)
+
+  posOrder         POSOrder          @relation(fields: [posOrderId], references: [id], onDelete: Cascade)
+  product          Product           @relation(fields: [productId], references: [id])
+  salesReturnItems SalesReturnItem[]
 }
 
 // ---------------------------------------------------------
@@ -451,12 +484,27 @@ model CreditMemo {
   exchangePurity    String?
   exchangeWeight    Decimal? @db.Decimal(20, 3)
 
+  // Sales Return & Component Breakdown (preserves both Rate-Lock & full INR value)
+  memoCategory         String   @default("ADVANCE") // ADVANCE, GOLD_EXCHANGE, SALES_RETURN
+  sourceOrderId        String?
+  sourceOrderChannel   String?  // POS, ONLINE
+  goldCreditBalance    Decimal  @default(0) @db.Decimal(20, 2)
+  diamondCreditBalance Decimal  @default(0) @db.Decimal(20, 2)
+  makingCreditBalance  Decimal  @default(0) @db.Decimal(20, 2)
+  taxCreditBalance     Decimal  @default(0) @db.Decimal(20, 2)
+  redeemableOnGold     Boolean  @default(true)
+  redeemableOnDiamond  Boolean  @default(true)
+  version              Int      @default(0)
+  returnMetadata       Json?
+
   expiresAt DateTime?
   createdAt DateTime  @default(now())
   updatedAt DateTime  @updatedAt
 
-  customer  User  @relation(fields: [customerId], references: [id])
-  createdBy User? @relation("CreditMemoCreator", fields: [createdById], references: [id])
+  customer     User                   @relation(fields: [customerId], references: [id])
+  createdBy    User?                  @relation("CreditMemoCreator", fields: [createdById], references: [id])
+  salesReturn  SalesReturn?           @relation("ReturnCreditMemo")
+  redemptions  CreditMemoRedemption[]
 }
 
 model Cashbook {
@@ -510,22 +558,48 @@ model Order {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  user            User        @relation(fields: [userId], references: [id])
-  shippingAddress Address     @relation(fields: [shippingAddressId], references: [id])
+  user            User          @relation(fields: [userId], references: [id])
+  shippingAddress Address       @relation(fields: [shippingAddressId], references: [id])
   items           OrderItem[]
   invoice         Invoice?
+  salesReturns    SalesReturn[] @relation("OnlineOrderReturns")
 }
 
 model OrderItem {
-  id         String  @id @default(uuid())
-  orderId    String
-  productId  String
-  quantity   Int
-  unitPrice  Decimal @db.Decimal(20, 2)
-  totalPrice Decimal @db.Decimal(20, 2)
+  id                   String  @id @default(uuid())
+  orderId              String
+  productId            String
+  quantity             Int
+  unitPrice            Decimal @db.Decimal(20, 2)
+  totalPrice           Decimal @db.Decimal(20, 2)
 
-  order   Order   @relation(fields: [orderId], references: [id], onDelete: Cascade)
-  product Product @relation(fields: [productId], references: [id])
+  // Immutable Billing Snapshot
+  metalType            String?
+  purity               String?
+  grossWeight          Decimal @default(0) @db.Decimal(10, 3)
+  netWeight            Decimal @default(0) @db.Decimal(10, 3)
+  stoneWeight          Decimal @default(0) @db.Decimal(10, 3)
+  billingMetalRate     Decimal @default(0) @db.Decimal(20, 2)
+  metalValue           Decimal @default(0) @db.Decimal(20, 2)
+  diamondCarat         Decimal @default(0) @db.Decimal(10, 3)
+  diamondValue         Decimal @default(0) @db.Decimal(20, 2)
+  otherStoneValue      Decimal @default(0) @db.Decimal(20, 2)
+  makingCharges        Decimal @default(0) @db.Decimal(20, 2)
+  makingDiscount       Decimal @default(0) @db.Decimal(20, 2)
+  additionalCharges    Decimal @default(0) @db.Decimal(20, 2)
+  invoiceDiscountShare Decimal @default(0) @db.Decimal(20, 2)
+  gstRate              Decimal @default(3) @db.Decimal(5, 2)
+  taxAmount            Decimal @default(0) @db.Decimal(20, 2)
+  pricingSnapshot      Json?
+
+  // Cumulative Return Tracking
+  returnedQty          Int     @default(0)
+  returnedWeight       Decimal @default(0) @db.Decimal(10, 3)
+  returnedDiamondCarat Decimal @default(0) @db.Decimal(10, 3)
+
+  order            Order             @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  product          Product           @relation(fields: [productId], references: [id])
+  salesReturnItems SalesReturnItem[]
 }
 
 model CustomOrder {
@@ -873,4 +947,149 @@ model Audit {
   performedBy User @relation("Auditor", fields: [performedById], references: [id])
 
   @@index([entityType, entityId])
+}
+
+// ---------------------------------------------------------
+// SALES RETURNS, INSPECTION & CREDIT MEMO REDEMPTION
+// ---------------------------------------------------------
+
+model CreditMemoRedemption {
+  id                String   @id @default(uuid())
+  creditMemoId      String
+  posOrderId        String
+  redeemedAmount    Decimal  @db.Decimal(20, 2)
+  goldCreditUsed    Decimal  @default(0) @db.Decimal(20, 2)
+  nonGoldCreditUsed Decimal  @default(0) @db.Decimal(20, 2)
+  consumedGrams     Decimal  @default(0) @db.Decimal(20, 4)
+  consumedPureGrams Decimal  @default(0) @db.Decimal(20, 4)
+  status            String   @default("APPLIED") // APPLIED, REVERSED
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  creditMemo CreditMemo @relation(fields: [creditMemoId], references: [id])
+  posOrder   POSOrder   @relation(fields: [posOrderId], references: [id], onDelete: Cascade)
+
+  @@index([creditMemoId])
+  @@index([posOrderId])
+}
+
+model SalesReturn {
+  id                     String   @id @default(uuid())
+  returnNumber           String   @unique
+  idempotencyKey         String   @unique
+  channel                String   @default("POS") // POS, ONLINE
+  posOrderId             String?
+  onlineOrderId          String?
+  originalStoreId        String?
+  processedStoreId       String
+  customerId             String
+
+  purchaseDate           DateTime
+  returnDate             DateTime @default(now())
+  daysSincePurchase      Int
+
+  isExceptionOverride    Boolean  @default(false)
+  overrideReason         String?
+  approvedById           String?
+
+  // Valuation Totals (derived strictly from original billing snapshot)
+  goldCreditAmount       Decimal  @default(0) @db.Decimal(20, 2)
+  diamondCreditAmount    Decimal  @default(0) @db.Decimal(20, 2)
+  makingCreditAmount     Decimal  @default(0) @db.Decimal(20, 2)
+  additionalCreditAmount Decimal  @default(0) @db.Decimal(20, 2)
+  discountReversed       Decimal  @default(0) @db.Decimal(20, 2)
+  deductionAmount        Decimal  @default(0) @db.Decimal(20, 2)
+  taxAdjustmentAmount    Decimal  @default(0) @db.Decimal(20, 2)
+  cgstAdjustment         Decimal  @default(0) @db.Decimal(20, 2)
+  sgstAdjustment         Decimal  @default(0) @db.Decimal(20, 2)
+  igstAdjustment         Decimal  @default(0) @db.Decimal(20, 2)
+  totalCreditAmount      Decimal  @db.Decimal(20, 2)
+
+  status                 String   @default("PENDING_INSPECTION") // PENDING_INSPECTION, APPROVED, CANCELLED
+  creditMemoId           String?  @unique
+  createdById            String
+  notes                  String?
+  cancelledAt            DateTime?
+  cancellationReason     String?
+
+  createdAt              DateTime @default(now())
+  updatedAt              DateTime @updatedAt
+
+  posOrder       POSOrder?         @relation("POSOrderReturns", fields: [posOrderId], references: [id])
+  onlineOrder    Order?            @relation("OnlineOrderReturns", fields: [onlineOrderId], references: [id])
+  originalStore  Store?            @relation("ReturnOriginalStore", fields: [originalStoreId], references: [id])
+  processedStore Store             @relation("ReturnProcessedStore", fields: [processedStoreId], references: [id])
+  customer       User              @relation("ReturnCustomer", fields: [customerId], references: [id])
+  createdBy      User              @relation("ReturnCreator", fields: [createdById], references: [id])
+  approvedBy     User?             @relation("ReturnApprover", fields: [approvedById], references: [id])
+  creditMemo     CreditMemo?       @relation("ReturnCreditMemo", fields: [creditMemoId], references: [id])
+  items          SalesReturnItem[]
+
+  @@index([customerId, createdAt])
+  @@index([processedStoreId, createdAt])
+  @@index([posOrderId])
+  @@index([onlineOrderId])
+}
+
+model SalesReturnItem {
+  id                   String    @id @default(uuid())
+  salesReturnId        String
+  posOrderItemId       String?
+  onlineOrderItemId    String?
+  productId            String
+
+  returnMode           String    @default("FULL") // FULL, PARTIAL_QTY, PARTIAL_WEIGHT, GOLD_ONLY, DIAMOND_ONLY
+  returnedQty          Int
+  returnedGrossWeight  Decimal   @default(0) @db.Decimal(10, 3)
+  returnedNetWeight    Decimal   @default(0) @db.Decimal(10, 3)
+  returnedDiamondCarat Decimal   @default(0) @db.Decimal(10, 3)
+
+  originalPurity       String?
+  originalMetalRate    Decimal   @default(0) @db.Decimal(20, 2)
+  goldCredit           Decimal   @default(0) @db.Decimal(20, 2)
+  diamondCredit        Decimal   @default(0) @db.Decimal(20, 2)
+  makingCredit         Decimal   @default(0) @db.Decimal(20, 2)
+  additionalCredit     Decimal   @default(0) @db.Decimal(20, 2)
+  discountReversed     Decimal   @default(0) @db.Decimal(20, 2)
+  deductionAmount      Decimal   @default(0) @db.Decimal(20, 2)
+  taxCredit            Decimal   @default(0) @db.Decimal(20, 2)
+  netItemCredit        Decimal   @db.Decimal(20, 2)
+
+  // Jewellery Inspection & Inventory State Machine
+  inspectedWeight      Decimal?  @db.Decimal(10, 3)
+  inspectedPurity      String?
+  inspectedBarcode     String?
+  missingStoneCount    Int       @default(0)
+  condition            String    @default("GOOD") // GOOD, DAMAGED, MISSING_STONE, WEIGHT_MISMATCH, PURITY_MISMATCH, BARCODE_MISMATCH
+  inspectionStatus     String    @default("PENDING") // PENDING, APPROVED_RESTOCK, QUARANTINED, SENT_FOR_REPAIR, SENT_FOR_MELTING, REJECTED
+  inventoryRestored    Boolean   @default(false)
+  inspectedById        String?
+  inspectedAt          DateTime?
+  inspectionNotes      String?
+
+  salesReturn     SalesReturn    @relation(fields: [salesReturnId], references: [id], onDelete: Cascade)
+  posOrderItem    POSOrderItem?  @relation(fields: [posOrderItemId], references: [id])
+  onlineOrderItem OrderItem?     @relation(fields: [onlineOrderItemId], references: [id])
+  product         Product        @relation(fields: [productId], references: [id])
+  inspectedBy     User?          @relation("ReturnInspector", fields: [inspectedById], references: [id])
+
+  @@index([salesReturnId])
+  @@index([posOrderItemId])
+  @@index([onlineOrderItemId])
+}
+
+model ReturnPolicyConfig {
+  id                       String   @id @default(uuid())
+  storeId                  String?  @unique // null = global default policy
+  returnWindowDays         Int      @default(7)
+  makingChargeRefundPolicy String   @default("FULL") // FULL, PARTIAL_PERCENT, NON_REFUNDABLE
+  makingRefundPercent      Decimal  @default(100) @db.Decimal(5, 2)
+  allowCrossBranchReturn   Boolean  @default(true)
+  allowOnlineToStoreReturn Boolean  @default(true)
+  allowReturnMemoOnGold    Boolean  @default(true)
+  allowReturnMemoOnDiamond Boolean  @default(true)
+  creditMemoValidityDays   Int      @default(365)
+  updatedById              String?
+  createdAt                DateTime @default(now())
+  updatedAt                DateTime @updatedAt
 }

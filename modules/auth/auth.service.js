@@ -297,17 +297,36 @@ const checkPhoneExists = async (phone) => {
 };
 
 /**
- * Verify credentials for POS Override (Managers/Admins)
+ * Verify credentials for POS Override (Managers/Admins) without rotating their active session tokens
  */
 const verifyPOSOverride = async (phoneOrEmail, password) => {
-  const result = await login(phoneOrEmail, password);
-  const user = result.user;
+  const identifier = String(phoneOrEmail || '').trim();
+  if (!identifier || !password) {
+    throw ApiError.badRequest('Manager phone/email and password are required');
+  }
+
+  const user = await prisma.user.findFirst({
+    where: {
+      OR: [
+        { phone: identifier },
+        { email: identifier.toLowerCase() }
+      ]
+    }
+  });
+
+  if (!user || !user.isActive || !user.password) {
+    throw ApiError.unauthorized('Invalid manager credentials');
+  }
+
+  const isMatch = await comparePassword(password, user.password);
+  if (!isMatch) {
+    throw ApiError.unauthorized('Invalid manager credentials');
+  }
 
   const { ROLE_PERMISSIONS, PERMISSIONS } = require('../../utils/constants');
-
   const allowedPermissions = ROLE_PERMISSIONS[user.role] || [];
-  if (!allowedPermissions.includes(PERMISSIONS.POS_OVERRIDE_BILL)) {
-    throw ApiError.forbidden('You do not have permission to override POS bills');
+  if (!allowedPermissions.includes(PERMISSIONS.POS_OVERRIDE_BILL) && !allowedPermissions.includes(PERMISSIONS.ORDER_REFUND)) {
+    throw ApiError.forbidden('You do not have permission to override POS bills or approve exceptional returns');
   }
 
   return {

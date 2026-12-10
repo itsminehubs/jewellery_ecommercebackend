@@ -19,7 +19,10 @@ const createOrder = async (userId, orderData) => {
         const orderItemsData = [];
 
         for (const cartItem of orderData.items) {
-            const product = await tx.product.findUnique({ where: { id: cartItem.product } });
+            const product = await tx.product.findUnique({
+                where: { id: cartItem.product },
+                include: { metalDetails: true, stoneDetails: true }
+            });
 
             if (!product) {
                 throw ApiError.badRequest('Product not found');
@@ -33,7 +36,7 @@ const createOrder = async (userId, orderData) => {
             const itemGrossTotal = price * cartItem.quantity;
 
             // finalPrice already includes GST. We need to extract the pre-tax amount and the tax amount.
-            const itemGstRate = product.gstRate || 3;
+            const itemGstRate = Number(product.gstRate || 3);
             // itemGrossTotal = itemSubtotal * (1 + itemGstRate/100)
             const itemSubtotal = itemGrossTotal / (1 + (itemGstRate / 100));
             const itemTax = itemGrossTotal - itemSubtotal;
@@ -41,15 +44,90 @@ const createOrder = async (userId, orderData) => {
             subtotal += itemSubtotal;
             totalTax += itemTax;
 
+            const metalType = product.metalDetails?.metalType || null;
+            const purity = product.metalDetails?.purity || null;
+            const grossWeight = Number(product.metalDetails?.grossWeight || 0);
+            const netWeight = Number(product.metalDetails?.netWeight || 0);
+            const stoneDetails = Array.isArray(product.stoneDetails) ? product.stoneDetails : [];
+            const stoneWeight = stoneDetails.reduce((s, st) => s + Number(st.netWeight || 0), 0);
+            const diamondStones = stoneDetails.filter(st => String(st.stoneType || '').toLowerCase() === 'diamond');
+            const diamondCarat = diamondStones.reduce((s, st) => s + (st.carat ? parseFloat(st.carat) : Number(st.netWeight || 0) / 0.2), 0);
+
+            let billingMetalRate = 0;
+            if (metalType && purity) {
+                const rateDoc = await tx.goldRate.findFirst({
+                    where: { metal: metalType.toLowerCase(), purity: { equals: purity, mode: 'insensitive' } },
+                    orderBy: [{ effectiveDate: 'desc' }, { createdAt: 'desc' }]
+                });
+                billingMetalRate = rateDoc ? Number(rateDoc.ratePerGram) : 0;
+            }
+            const wastagePct = Number(product.wastage || 0);
+            const metalValue = Number(((netWeight * (1 + wastagePct / 100)) * billingMetalRate * cartItem.quantity).toFixed(2));
+
+            let diamondValue = 0;
+            let otherStoneValue = 0;
+            for (const st of stoneDetails) {
+                const isDia = String(st.stoneType || '').toLowerCase() === 'diamond';
+                let rate = Number(st.rate || 0);
+                if (isDia) {
+                    const diaDoc = await tx.diamondRate.findFirst({
+                        where: { cut: st.cut || 'All', color: st.color || 'All', clarity: st.clarity || 'All' },
+                        orderBy: { effectiveDate: 'desc' }
+                    }) || await tx.diamondRate.findFirst({
+                        where: { cut: 'All', color: 'All', clarity: 'All' },
+                        orderBy: { effectiveDate: 'desc' }
+                    });
+                    if (diaDoc) rate = Number(diaDoc.ratePerCarat);
+                    const carats = st.carat ? parseFloat(st.carat) : (Number(st.netWeight || 0) / 0.2);
+                    diamondValue += carats * rate;
+                } else {
+                    const carats = st.carat ? parseFloat(st.carat) : 0;
+                    otherStoneValue += carats > 0 ? carats * rate : Number(st.netWeight || 0) * rate;
+                }
+            }
+            if (Number(product.stoneCharges || 0) > 0 && diamondValue === 0 && otherStoneValue === 0) {
+                otherStoneValue = Number(product.stoneCharges);
+            }
+            diamondValue = Number((diamondValue * cartItem.quantity).toFixed(2));
+            otherStoneValue = Number((otherStoneValue * cartItem.quantity).toFixed(2));
+
+            const rawMaking = product.makingChargeType === 'per_gram'
+                ? Number(product.makingCharges || 0) * netWeight * cartItem.quantity
+                : Number(product.makingCharges || 0) * cartItem.quantity;
+            const makingDisc = Number((rawMaking * (Number(product.discount || 0) / 100)).toFixed(2));
+
             orderItemsData.push({
                 productId: product.id,
                 name: product.name,
-                image: '', // Can pull from product images if available
+                image: '',
                 quantity: cartItem.quantity,
                 price: price,
                 costPrice: product.purchasePrice ? Number(product.purchasePrice) : 0,
                 gstRate: itemGstRate,
-                taxAmount: itemTax
+                taxAmount: Number(itemTax.toFixed(2)),
+                metalType,
+                purity,
+                grossWeight: Number((grossWeight * cartItem.quantity).toFixed(3)),
+                netWeight: Number((netWeight * cartItem.quantity).toFixed(3)),
+                stoneWeight: Number((stoneWeight * cartItem.quantity).toFixed(3)),
+                billingMetalRate,
+                metalValue,
+                diamondCarat: Number((diamondCarat * cartItem.quantity).toFixed(3)),
+                diamondValue,
+                otherStoneValue,
+                makingCharges: Number(rawMaking.toFixed(2)),
+                makingDiscount: makingDisc,
+                itemSubtotal: Number(itemSubtotal.toFixed(2)),
+                pricingSnapshot: {
+                    unitGrossWeight: grossWeight,
+                    unitNetWeight: netWeight,
+                    unitStoneWeight: stoneWeight,
+                    wastage: wastagePct,
+                    makingChargeType: product.makingChargeType,
+                    unitMakingCharges: Number(product.makingCharges || 0),
+                    discountPercent: Number(product.discount || 0),
+                    stoneDetailsSnapshot: stoneDetails
+                }
             });
 
             await inventoryService.updateStock(product.id, -cartItem.quantity, {
@@ -79,7 +157,7 @@ const createOrder = async (userId, orderData) => {
 
             await tx.coupon.update({
                 where: { id: coupon.id },
-                data: { usedCount: { increment: 1 } }
+                data: { usageCount: { increment: 1 } }
             });
         }
 
@@ -116,7 +194,23 @@ const createOrder = async (userId, orderData) => {
                         productId: item.productId,
                         quantity: item.quantity,
                         unitPrice: item.price,
-                        totalPrice: (item.price * item.quantity) + item.taxAmount
+                        totalPrice: (item.price * item.quantity) + item.taxAmount,
+                        metalType: item.metalType,
+                        purity: item.purity,
+                        grossWeight: item.grossWeight,
+                        netWeight: item.netWeight,
+                        stoneWeight: item.stoneWeight,
+                        billingMetalRate: item.billingMetalRate,
+                        metalValue: item.metalValue,
+                        diamondCarat: item.diamondCarat,
+                        diamondValue: item.diamondValue,
+                        otherStoneValue: item.otherStoneValue,
+                        makingCharges: item.makingCharges,
+                        makingDiscount: item.makingDiscount,
+                        invoiceDiscountShare: subtotal > 0 ? Number(((item.itemSubtotal / subtotal) * discount).toFixed(2)) : 0,
+                        gstRate: item.gstRate,
+                        taxAmount: item.taxAmount,
+                        pricingSnapshot: item.pricingSnapshot
                     }))
                 }
             },

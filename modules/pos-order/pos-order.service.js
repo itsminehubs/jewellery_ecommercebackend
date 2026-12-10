@@ -51,6 +51,7 @@ const calculateCartPrice = async (items, storeId, lockedGoldRate = null, creditM
     }
 
     let activeMemos = [];
+    let salesReturnMonetaryMemos = [];
     if (memoLookupIds.length > 0) {
         const foundMemos = await prisma.creditMemo.findMany({
             where: {
@@ -64,7 +65,9 @@ const calculateCartPrice = async (items, storeId, lockedGoldRate = null, creditM
         });
 
         for (const m of foundMemos) {
-            if (m && !activeMemos.some(am => am.id === m.id)) {
+            if (m && !activeMemos.some(am => am.id === m.id) && !salesReturnMonetaryMemos.some(sm => sm.id === m.id)) {
+                if (m.expiresAt && new Date(m.expiresAt) < new Date()) continue;
+                const memoCategory = m.memoCategory || 'ADVANCE';
                 const refPurity = m.referencePurity || m.exchangePurity || '22K';
                 const rate = toDecimal(m.lockedGoldRate || 0);
                 const balance = toDecimal(m.balance || 0);
@@ -77,22 +80,80 @@ const calculateCartPrice = async (items, storeId, lockedGoldRate = null, creditM
                     grams = balance.dividedBy(rate);
                 }
 
-                if (grams.gt(0) && rate.gt(0) && balance.gt(0)) {
+                const goldBal = toDecimal(m.goldCreditBalance || 0);
+                const nonGoldBal = Decimal.max(
+                    0,
+                    toDecimal(m.diamondCreditBalance || 0)
+                        .plus(toDecimal(m.makingCreditBalance || 0))
+                        .plus(toDecimal(m.taxCreditBalance || 0))
+                );
+
+                const rawBuckets = Array.isArray(m.returnMetadata?.purityBuckets) ? m.returnMetadata.purityBuckets : [];
+                const purityBuckets = rawBuckets.length > 0
+                    ? rawBuckets.map(b => ({
+                        purity: String(b.purity || refPurity).trim().toUpperCase(),
+                        grams: toDecimal(b.grams || 0),
+                        remainingGrams: toDecimal(b.remainingGrams ?? b.grams ?? 0),
+                        rate: toDecimal(b.rate || rate),
+                        amount: toDecimal(b.amount || 0),
+                        remainingAmount: toDecimal(b.remainingAmount ?? b.amount ?? 0),
+                        consumedGrams: new Decimal(0),
+                        consumedValue: new Decimal(0)
+                    }))
+                    : (memoCategory === 'SALES_RETURN' && grams.gt(0) && rate.gt(0)
+                        ? [{
+                            purity: String(refPurity).trim().toUpperCase(),
+                            grams,
+                            remainingGrams: grams,
+                            rate,
+                            amount: goldBal.gt(0) ? goldBal : grams.times(rate),
+                            remainingAmount: goldBal.gt(0) ? goldBal : grams.times(rate),
+                            consumedGrams: new Decimal(0),
+                            consumedValue: new Decimal(0)
+                        }]
+                        : []);
+
+                if (grams.gt(0) && rate.gt(0) && balance.gt(0) && (memoCategory !== 'SALES_RETURN' || m.redeemableOnGold !== false)) {
                     const refKarat = toDecimal(parseKarat(refPurity));
                     const pureGrams = grams.times(refKarat).dividedBy(24);
                     const origAmt = toDecimal(m.originalAmount || balance);
                     activeMemos.push({
                         id: m.id,
                         memoId: m.memoId,
+                        memoCategory,
                         referencePurity: refPurity,
                         refKarat: refKarat,
                         lockedRate: rate,
                         balance: balance,
                         originalAmount: origAmt,
+                        goldCreditBalance: goldBal,
+                        nonGoldCreditBalance: nonGoldBal.gt(0) ? nonGoldBal : Decimal.max(0, balance.minus(goldBal)),
+                        redeemableOnGold: m.redeemableOnGold !== false,
+                        redeemableOnDiamond: m.redeemableOnDiamond !== false,
+                        purityBuckets,
                         initialGrams: grams,
                         availableGrams: new Decimal(grams),
                         initialPureGrams: pureGrams,
                         availablePureGold: new Decimal(pureGrams),
+                        consumedGrams: new Decimal(0),
+                        consumedValue: new Decimal(0),
+                        createdAt: m.createdAt
+                    });
+                } else if (memoCategory === 'SALES_RETURN' && balance.gt(0)) {
+                    salesReturnMonetaryMemos.push({
+                        id: m.id,
+                        memoId: m.memoId,
+                        memoCategory,
+                        referencePurity: refPurity,
+                        lockedRate: rate,
+                        balance,
+                        originalAmount: toDecimal(m.originalAmount || balance),
+                        goldCreditBalance: goldBal,
+                        nonGoldCreditBalance: nonGoldBal.gt(0) ? nonGoldBal : Decimal.max(0, balance.minus(goldBal)),
+                        redeemableOnGold: m.redeemableOnGold !== false,
+                        redeemableOnDiamond: m.redeemableOnDiamond !== false,
+                        initialGrams: grams,
+                        availableGrams: new Decimal(grams),
                         consumedGrams: new Decimal(0),
                         consumedValue: new Decimal(0),
                         createdAt: m.createdAt
@@ -242,10 +303,11 @@ const calculateCartPrice = async (items, storeId, lockedGoldRate = null, creditM
         const stoneDetails = productData.stoneDetails;
         const grossWeight = metalDetails?.grossWeight ? Number(metalDetails.grossWeight) : (productData.grossWeight ? Number(productData.grossWeight) : 0);
         let totalStoneWeight = 0;
-        let dynamicStoneValue = 0;
+        let dynamicDiamondValue = 0;
+        let dynamicOtherStoneValue = 0;
         let hasDiamonds = false;
 
-        // 1. Calculate Stone Weight and Value
+        // 1. Calculate Stone Weight and Value (separating Diamonds vs Precious Stones)
         if (stoneDetails && stoneDetails.length > 0) {
             for (let stone of stoneDetails) {
                 let caratVal = stone.carat ? parseFloat(stone.carat) : 0;
@@ -256,7 +318,7 @@ const calculateCartPrice = async (items, storeId, lockedGoldRate = null, creditM
                 totalStoneWeight += stoneWeightGrams;
 
                 let rate = stone.rate ? Number(stone.rate) : 0;
-                if (stone.stoneType === 'Diamond') {
+                if (String(stone.stoneType || '').trim().toLowerCase() === 'diamond') {
                     hasDiamonds = true;
                     const query = {
                         cut: stone.cut || 'All',
@@ -277,25 +339,29 @@ const calculateCartPrice = async (items, storeId, lockedGoldRate = null, creditM
                         rate = Number(diamondRateDoc.ratePerCarat);
                     }
                     const calculationCarat = caratVal > 0 ? caratVal : (stoneWeightGrams / 0.200);
-                    dynamicStoneValue += calculationCarat * rate;
+                    dynamicDiamondValue += calculationCarat * rate;
                 } else {
                     if (caratVal > 0) {
-                        dynamicStoneValue += caratVal * rate;
+                        dynamicOtherStoneValue += caratVal * rate;
                     } else {
-                        dynamicStoneValue += stoneWeightGrams * rate;
+                        dynamicOtherStoneValue += stoneWeightGrams * rate;
                     }
                 }
             }
         }
 
         const manualStoneCharges = productData.stoneCharges ? Number(productData.stoneCharges) : 0;
+        const dynamicStoneValue = dynamicDiamondValue + dynamicOtherStoneValue;
         let stoneValue = roundTo2(dynamicStoneValue > 0 ? dynamicStoneValue : manualStoneCharges);
+        let diamondValue = roundTo2(dynamicStoneValue > 0 ? dynamicDiamondValue : (hasDiamonds ? manualStoneCharges : 0));
+        let otherStoneValue = roundTo2(dynamicStoneValue > 0 ? dynamicOtherStoneValue : (hasDiamonds ? 0 : manualStoneCharges));
 
         const activeDiamondScheme = activeSchemes.find(s => s.schemeType === 'DIAMOND' && s.diamondDiscountPercent > 0);
         let diamondDiscountAmount = 0;
-        if (activeDiamondScheme && stoneValue > 0 && hasDiamonds) {
-            diamondDiscountAmount = roundTo2(stoneValue * (activeDiamondScheme.diamondDiscountPercent / 100));
-            stoneValue = Math.max(0, roundTo2(stoneValue - diamondDiscountAmount));
+        if (activeDiamondScheme && diamondValue > 0 && hasDiamonds) {
+            diamondDiscountAmount = roundTo2(diamondValue * (activeDiamondScheme.diamondDiscountPercent / 100));
+            diamondValue = Math.max(0, roundTo2(diamondValue - diamondDiscountAmount));
+            stoneValue = roundTo2(diamondValue + otherStoneValue);
         }
 
         // 2. Authoritative Product Classification:
@@ -368,6 +434,8 @@ const calculateCartPrice = async (items, storeId, lockedGoldRate = null, creditM
             grossWeight,
             totalStoneWeight,
             stoneValue,
+            diamondValue,
+            otherStoneValue,
             hasDiamonds,
             isGoldMetal,
             rawMetalType,
@@ -413,8 +481,52 @@ const calculateCartPrice = async (items, storeId, lockedGoldRate = null, creditM
         // Apply Credit Memo allocation: Only 22K and below (22K -> 18K -> 14K); 24K is excluded
         if (isGoldMetal && totalItemGoldWeight.gt(0) && prodKarat.lte(22) && activeMemos.some(m => m.availablePureGold && m.availablePureGold.gt(0))) {
             let neededPureGold = new Decimal(pItem.productPureGoldReq);
+            let neededExactGrams = new Decimal(totalItemGoldWeight);
+            const upperProdPurity = String(productPurity || '').trim().toUpperCase();
 
             for (const memo of activeMemos) {
+                if (memo.memoCategory === 'SALES_RETURN') {
+                    // Exact per-purity rate lock WITHOUT 22K normalization
+                    if (neededExactGrams.lte(0)) continue;
+                    const bucket = (memo.purityBuckets || []).find(
+                        b => b.purity === upperProdPurity && b.remainingGrams.gt(0)
+                    );
+                    if (!bucket) continue;
+
+                    const applyGrams = Decimal.min(bucket.remainingGrams, neededExactGrams);
+                    if (applyGrams.lte(0)) continue;
+
+                    bucket.remainingGrams = Decimal.max(0, bucket.remainingGrams.minus(applyGrams));
+                    bucket.consumedGrams = bucket.consumedGrams.plus(applyGrams);
+                    neededExactGrams = Decimal.max(0, neededExactGrams.minus(applyGrams));
+
+                    const bucketPure = applyGrams.times(prodKarat).dividedBy(24);
+                    neededPureGold = Decimal.max(0, neededPureGold.minus(bucketPure));
+                    memo.availableGrams = Decimal.max(0, memo.availableGrams.minus(applyGrams));
+                    memo.availablePureGold = Decimal.max(0, memo.availablePureGold.minus(bucketPure));
+                    memo.consumedGrams = memo.consumedGrams.plus(applyGrams);
+
+                    const memoPortionValue = applyGrams.times(bucket.rate);
+                    bucket.consumedValue = bucket.consumedValue.plus(memoPortionValue);
+                    bucket.remainingAmount = Decimal.max(0, bucket.remainingAmount.minus(memoPortionValue));
+                    memo.consumedValue = memo.consumedValue.plus(memoPortionValue);
+
+                    lockedPortionValue = lockedPortionValue.plus(memoPortionValue);
+                    appliedProductGrams = appliedProductGrams.plus(applyGrams);
+
+                    itemConsumedBreakdown.push({
+                        memoId: memo.memoId,
+                        referencePurity: bucket.purity,
+                        lockedRate: Number(bucket.rate.toFixed(2)),
+                        effectiveKaratRate: Number(bucket.rate.toFixed(2)),
+                        appliedProductGrams: Number(applyGrams.toFixed(6)),
+                        consumedRefGrams: Number(applyGrams.toFixed(6)),
+                        portionValue: Number(memoPortionValue.toFixed(2))
+                    });
+                    continue;
+                }
+
+                // Existing ADVANCE / GOLD_EXCHANGE pure-gold normalization & cross-purity logic (untouched!)
                 if (memo.availablePureGold.lte(0) || neededPureGold.lte(0)) continue;
 
                 const fundPureGold = Decimal.min(memo.availablePureGold, neededPureGold);
@@ -434,6 +546,7 @@ const calculateCartPrice = async (items, storeId, lockedGoldRate = null, creditM
 
                 // Converted product grams covered:
                 const applyGrams = fundPureGold.times(24).dividedBy(prodKarat);
+                neededExactGrams = Decimal.max(0, neededExactGrams.minus(applyGrams));
 
                 const memoPortionValue = refGramsConsumed.times(memo.lockedRate);
                 memo.consumedValue = memo.consumedValue.plus(memoPortionValue);
@@ -597,6 +710,8 @@ const calculateCartPrice = async (items, storeId, lockedGoldRate = null, creditM
                 eligibleGoldWeight: Number(eligibleGoldWeight.toFixed(3)),
                 discountedMakingValue: Number(discountedMakingValue.toFixed(2)),
                 stoneValue,
+                diamondValue: pItem.diamondValue,
+                otherStoneValue: pItem.otherStoneValue,
                 discountAmount: Number(totalDiscountAmount.toFixed(2)),
                 subtotal: Number(subtotal.toFixed(2)),
                 gst: Number(gst.toFixed(2)),
@@ -636,18 +751,52 @@ const calculateCartPrice = async (items, storeId, lockedGoldRate = null, creditM
     calculatedItems.sort((a, b) => a.originalIndex - b.originalIndex);
     calculatedItems.forEach(i => { delete i.originalIndex; });
 
+    const cartFinalTotal = cartSubtotal.plus(cartGst);
+    let remainingPayableForReturnMemos = new Decimal(cartFinalTotal);
+
     let totalAdvanceDeduction = new Decimal(0);
     for (const m of activeMemos) {
         let cashDeducted = new Decimal(0);
-        if (m.initialGrams && m.initialGrams.gt(0)) {
-            const fractionConsumed = Decimal.min(1, m.consumedGrams.dividedBy(m.initialGrams));
-            cashDeducted = Decimal.min(m.balance, fractionConsumed.times(m.originalAmount || m.balance));
+        if (m.memoCategory === 'SALES_RETURN') {
+            // Preserve both rate-locked gold value AND remaining saved diamond/making/tax INR value
+            const goldPortion = Decimal.min(m.balance, m.consumedValue);
+            const afterGoldPayable = Decimal.max(0, remainingPayableForReturnMemos.minus(goldPortion));
+            const nonGoldAvail = Decimal.max(0, m.balance.minus(goldPortion));
+            const nonGoldApplied = m.consumedGrams.gt(0)
+                ? Decimal.min(m.nonGoldCreditBalance.gt(0) ? m.nonGoldCreditBalance : nonGoldAvail, afterGoldPayable)
+                : ((m.redeemableOnDiamond || m.redeemableOnGold) ? Decimal.min(m.balance, afterGoldPayable) : new Decimal(0));
+            cashDeducted = Decimal.min(m.balance, Decimal.min(remainingPayableForReturnMemos, goldPortion.plus(nonGoldApplied)));
+            m.goldCreditUsed = Decimal.min(goldPortion, cashDeducted);
+            m.nonGoldCreditUsed = Decimal.max(0, cashDeducted.minus(m.goldCreditUsed));
+            remainingPayableForReturnMemos = Decimal.max(0, remainingPayableForReturnMemos.minus(cashDeducted));
         } else {
-            cashDeducted = Decimal.min(m.balance, m.consumedValue);
+            if (m.initialGrams && m.initialGrams.gt(0)) {
+                const fractionConsumed = Decimal.min(1, m.consumedGrams.dividedBy(m.initialGrams));
+                cashDeducted = Decimal.min(m.balance, fractionConsumed.times(m.originalAmount || m.balance));
+            } else {
+                cashDeducted = Decimal.min(m.balance, m.consumedValue);
+            }
+            m.goldCreditUsed = cashDeducted;
+            m.nonGoldCreditUsed = new Decimal(0);
+            remainingPayableForReturnMemos = Decimal.max(0, remainingPayableForReturnMemos.minus(cashDeducted));
         }
         m.cashAdvanceDeducted = cashDeducted;
         totalAdvanceDeduction = totalAdvanceDeduction.plus(cashDeducted);
     }
+
+    for (const sm of salesReturnMonetaryMemos) {
+        const hasAnyDiamond = calculatedItems.some(ci => (ci.stoneDetails || []).some(s => String(s.stoneType || '').toLowerCase() === 'diamond') || Number(ci.calculatedPrice?.stoneValue || 0) > 0);
+        const hasAnyGold = calculatedItems.some(ci => String(ci.metalDetails?.metalType || '').toLowerCase() === 'gold');
+        const eligible = (!hasAnyDiamond || sm.redeemableOnDiamond) && (!hasAnyGold || sm.redeemableOnGold);
+        const applied = eligible ? Decimal.min(sm.balance, remainingPayableForReturnMemos) : new Decimal(0);
+        sm.cashAdvanceDeducted = applied;
+        sm.goldCreditUsed = new Decimal(0);
+        sm.nonGoldCreditUsed = applied;
+        remainingPayableForReturnMemos = Decimal.max(0, remainingPayableForReturnMemos.minus(applied));
+        totalAdvanceDeduction = totalAdvanceDeduction.plus(applied);
+    }
+
+    const allResolvedMemos = [...activeMemos, ...salesReturnMonetaryMemos];
 
     return {
         items: calculatedItems,
@@ -656,24 +805,27 @@ const calculateCartPrice = async (items, storeId, lockedGoldRate = null, creditM
             subtotal: roundTo2(cartSubtotal.toNumber()),
             gst: roundTo2(cartGst.toNumber()),
             total: roundTo2(cartSubtotal.plus(cartGst).toNumber()),
-            goldLock: activeMemos.length > 0 && activeMemos.some(m => m.consumedGrams.gt(0) || m.initialGrams.gt(0)) ? {
-                memoId: activeMemos.map(m => m.memoId).join(', '),
-                referencePurity: activeMemos[0]?.referencePurity || '22K',
-                lockedRate: activeMemos[0]?.lockedRate.toNumber() || 0,
-                initialAvailableGrams: roundTo4(activeMemos.reduce((s, m) => s.plus(m.initialGrams), new Decimal(0)).toNumber()),
-                consumedRefGrams: roundTo4(activeMemos.reduce((s, m) => s.plus(m.consumedGrams), new Decimal(0)).toNumber()),
-                remainingRefGrams: roundTo4(activeMemos.reduce((s, m) => s.plus(m.availableGrams), new Decimal(0)).toNumber()),
+            goldLock: allResolvedMemos.length > 0 && allResolvedMemos.some(m => m.consumedGrams.gt(0) || m.initialGrams.gt(0) || (m.cashAdvanceDeducted && m.cashAdvanceDeducted.gt(0))) ? {
+                memoId: allResolvedMemos.map(m => m.memoId).join(', '),
+                referencePurity: allResolvedMemos[0]?.referencePurity || '22K',
+                lockedRate: allResolvedMemos[0]?.lockedRate.toNumber() || 0,
+                initialAvailableGrams: roundTo4(allResolvedMemos.reduce((s, m) => s.plus(m.initialGrams), new Decimal(0)).toNumber()),
+                consumedRefGrams: roundTo4(allResolvedMemos.reduce((s, m) => s.plus(m.consumedGrams), new Decimal(0)).toNumber()),
+                remainingRefGrams: roundTo4(allResolvedMemos.reduce((s, m) => s.plus(m.availableGrams), new Decimal(0)).toNumber()),
                 totalLockedGoldValue: roundTo2(totalLockedGoldValue.toNumber()),
                 totalCustomerSavings: roundTo2(totalCustomerSavings.toNumber()),
                 totalAdvanceDeduction: roundTo2(totalAdvanceDeduction.toNumber()),
-                memos: activeMemos.map(m => ({
+                memos: allResolvedMemos.map(m => ({
                     memoId: m.memoId,
+                    memoCategory: m.memoCategory || 'ADVANCE',
                     referencePurity: m.referencePurity,
                     lockedRate: Number(m.lockedRate.toFixed(2)),
                     initialAvailableGrams: Number(m.initialGrams.toFixed(4)),
                     consumedRefGrams: Number(m.consumedGrams.toFixed(4)),
                     remainingRefGrams: Number(m.availableGrams.toFixed(4)),
                     consumedValue: Number((m.cashAdvanceDeducted || m.consumedValue).toFixed(2)),
+                    goldCreditUsed: Number((m.goldCreditUsed || 0).toFixed(2)),
+                    nonGoldCreditUsed: Number((m.nonGoldCreditUsed || 0).toFixed(2)),
                     lockedGoldDeliveredValue: Number(m.consumedValue.toFixed(2)),
                     remainingBalance: Number(Decimal.max(0, m.balance.minus(m.cashAdvanceDeducted || m.consumedValue)).toFixed(2))
                 }))
@@ -953,6 +1105,7 @@ const createOrder = async (orderData) => {
                 let missingGrams = 0;
                 let newStatus = 'redeemed';
                 let schemeRedemptionAudit = null;
+                let schemeGoldRateUsed = null;
 
                 if (scheme.schemeType === 'GOLD') {
                     const totalAccumulated = Number(scheme.accumulatedGrams || 0);
@@ -971,7 +1124,6 @@ const createOrder = async (orderData) => {
                     newStatus = leftoverGrams > 0.0001 ? 'partially_redeemed' : 'redeemed';
                     remainingGoldWeightToCover = Math.max(0, remainingGoldWeightToCover - gramsDebited);
 
-                    let schemeGoldRateUsed = null;
                     const p = String(scheme.purity || '22K').trim().toUpperCase();
                     const aliases = (p === '22K' || p === '916' || p === '22KT') ? ['22K', '916', '22KT'] :
                                     (p === '18K' || p === '750' || p === '18KT') ? ['18K', '750', '18KT'] :
@@ -1076,7 +1228,8 @@ const createOrder = async (orderData) => {
             }
         }
 
-        // 3. Handle Credit Memo Redemption
+        // 3. Handle Credit Memo Redemption (with row-level FOR UPDATE lock + relational tracking)
+        const creditMemoRedemptionCreates = [];
         if (totalCreditMemo > 0) {
             const verifiedCustomerPhonesInBatch = new Set();
             for (const payment of orderData.payments) {
@@ -1086,6 +1239,13 @@ const createOrder = async (orderData) => {
                     }
 
                     const parsedAmount = Number(payment.amount);
+                    if (parsedAmount <= 0) {
+                        throw new ApiError(400, `Credit Memo #${payment.referenceId} payment amount must be positive.`);
+                    }
+
+                    // Row lock prevents two cashiers from redeeming the same CreditMemo concurrently
+                    await tx.$queryRaw`SELECT id FROM "CreditMemo" WHERE "memoId" = ${payment.referenceId.trim()} FOR UPDATE`;
+
                     const memo = await tx.creditMemo.findFirst({
                         where: {
                             memoId: payment.referenceId.trim()
@@ -1094,6 +1254,13 @@ const createOrder = async (orderData) => {
                     });
 
                     if (!memo) throw new ApiError(404, `Credit Memo #${payment.referenceId} not found.`);
+                    if (memo.status === 'cancelled') throw new ApiError(400, `Credit Memo #${memo.memoId} is cancelled and cannot be redeemed.`);
+                    if (memo.expiresAt && new Date(memo.expiresAt) < new Date()) {
+                        throw new ApiError(400, `Credit Memo #${memo.memoId} has expired.`);
+                    }
+                    if (orderData.customerId && memo.customerId && memo.customerId !== orderData.customerId) {
+                        throw new ApiError(403, `Security Alert: Credit Memo #${memo.memoId} belongs to a different customer.`);
+                    }
                     if (Number(memo.balance) < parsedAmount) {
                         throw new ApiError(400, `Credit Memo #${payment.referenceId} has insufficient balance. (Available: ₹${memo.balance}, Required: ₹${parsedAmount})`);
                     }
@@ -1154,29 +1321,105 @@ const createOrder = async (orderData) => {
                     let newRemainingPureGrams = memo.remainingPureGrams !== null ? toDecimal(memo.remainingPureGrams) : null;
 
                     let gramsConsumed = new Decimal(0);
+                    let pureGramsConsumed = new Decimal(0);
                     const refPurity = memo.referencePurity || memo.exchangePurity || '22K';
                     const rate = toDecimal(memo.lockedGoldRate || 0);
 
                     if (newBalance <= 0) {
                         gramsConsumed = toDecimal(memo.remainingGrams || 0);
+                        pureGramsConsumed = toDecimal(memo.remainingPureGrams || 0);
                         newRemainingGrams = new Decimal(0);
                         newRemainingPureGrams = new Decimal(0);
                     } else if (rate.gt(0)) {
                         // Check if exact consumed reference grams is supplied from backend calculated cart
-                        if (payment.consumedRefGrams && Number(payment.consumedRefGrams) > 0) {
+                        if (payment.consumedRefGrams !== undefined && payment.consumedRefGrams !== null && Number(payment.consumedRefGrams) >= 0) {
                             gramsConsumed = toDecimal(payment.consumedRefGrams);
                         } else {
                             gramsConsumed = parsedAmt.dividedBy(rate);
                         }
 
                         if (newRemainingGrams !== null) {
+                            gramsConsumed = Decimal.min(newRemainingGrams, gramsConsumed);
                             newRemainingGrams = Decimal.max(0, newRemainingGrams.minus(gramsConsumed));
                         }
                         if (newRemainingPureGrams !== null) {
-                            const pureGramsConsumed = toDecimal(toPureGoldGrams(gramsConsumed.toNumber(), refPurity));
+                            pureGramsConsumed = toDecimal(toPureGoldGrams(gramsConsumed.toNumber(), refPurity));
                             newRemainingPureGrams = Decimal.max(0, newRemainingPureGrams.minus(pureGramsConsumed));
                         }
                     }
+
+                    // Deduct component balances proportionally on SALES_RETURN memos so partial redemptions track accurately
+                    let newGoldBal = toDecimal(memo.goldCreditBalance || 0);
+                    let newDiaBal = toDecimal(memo.diamondCreditBalance || 0);
+                    let newMakingBal = toDecimal(memo.makingCreditBalance || 0);
+                    let newTaxBal = toDecimal(memo.taxCreditBalance || 0);
+                    let goldUsedAmt = new Decimal(0);
+                    let nonGoldUsedAmt = new Decimal(0);
+
+                    if (memo.memoCategory === 'SALES_RETURN') {
+                        const explicitGoldUsed = payment.goldCreditUsed !== undefined ? toDecimal(payment.goldCreditUsed) : (gramsConsumed.gt(0) && rate.gt(0) ? Decimal.min(newGoldBal, gramsConsumed.times(rate)) : new Decimal(0));
+                        goldUsedAmt = Decimal.min(newGoldBal, Decimal.min(parsedAmt, explicitGoldUsed));
+                        newGoldBal = Decimal.max(0, newGoldBal.minus(goldUsedAmt));
+                        let remNonGold = Decimal.max(0, parsedAmt.minus(goldUsedAmt));
+                        nonGoldUsedAmt = remNonGold;
+
+                        const takeTax = Decimal.min(newTaxBal, remNonGold);
+                        newTaxBal = Decimal.max(0, newTaxBal.minus(takeTax));
+                        remNonGold = remNonGold.minus(takeTax);
+
+                        const takeMaking = Decimal.min(newMakingBal, remNonGold);
+                        newMakingBal = Decimal.max(0, newMakingBal.minus(takeMaking));
+                        remNonGold = remNonGold.minus(takeMaking);
+
+                        const takeDia = Decimal.min(newDiaBal, remNonGold);
+                        newDiaBal = Decimal.max(0, newDiaBal.minus(takeDia));
+                        remNonGold = remNonGold.minus(takeDia);
+
+                        if (remNonGold.gt(0) && newGoldBal.gt(0)) {
+                            const extraGold = Decimal.min(newGoldBal, remNonGold);
+                            newGoldBal = Decimal.max(0, newGoldBal.minus(extraGold));
+                            goldUsedAmt = goldUsedAmt.plus(extraGold);
+                            nonGoldUsedAmt = Decimal.max(0, parsedAmt.minus(goldUsedAmt));
+                            if (rate.gt(0) && newRemainingGrams !== null && gramsConsumed.eq(0)) {
+                                const eqGrams = Decimal.min(newRemainingGrams, extraGold.dividedBy(rate));
+                                gramsConsumed = eqGrams;
+                                pureGramsConsumed = toDecimal(toPureGoldGrams(eqGrams.toNumber(), refPurity));
+                                newRemainingGrams = Decimal.max(0, newRemainingGrams.minus(eqGrams));
+                                if (newRemainingPureGrams !== null) {
+                                    newRemainingPureGrams = Decimal.max(0, newRemainingPureGrams.minus(pureGramsConsumed));
+                                }
+                            }
+                        }
+                    }
+
+                    // Update per-purity buckets on SALES_RETURN memo without 22K normalization
+                    let updatedReturnMetadata = memo.returnMetadata || undefined;
+                    if (memo.memoCategory === 'SALES_RETURN' && memo.returnMetadata && Array.isArray(memo.returnMetadata.purityBuckets)) {
+                        let remGramsToDeduct = gramsConsumed;
+                        let remGoldAmtToDeduct = goldUsedAmt;
+                        const nextBuckets = memo.returnMetadata.purityBuckets.map(b => {
+                            const bRemGrams = toDecimal(b.remainingGrams ?? b.grams ?? 0);
+                            const bRemAmt = toDecimal(b.remainingAmount ?? b.amount ?? 0);
+                            const bRate = toDecimal(b.rate || 0);
+                            if (remGramsToDeduct.gt(0) && bRemGrams.gt(0)) {
+                                const takeG = Decimal.min(bRemGrams, remGramsToDeduct);
+                                const takeA = Decimal.min(bRemAmt, takeG.times(bRate));
+                                remGramsToDeduct = Decimal.max(0, remGramsToDeduct.minus(takeG));
+                                remGoldAmtToDeduct = Decimal.max(0, remGoldAmtToDeduct.minus(takeA));
+                                return {
+                                    ...b,
+                                    remainingGrams: Number(Decimal.max(0, bRemGrams.minus(takeG)).toFixed(4)),
+                                    remainingAmount: Number(Decimal.max(0, bRemAmt.minus(takeA)).toFixed(2))
+                                };
+                            }
+                            return b;
+                        });
+                        updatedReturnMetadata = { ...memo.returnMetadata, purityBuckets: nextBuckets };
+                    }
+
+                    const isDepleted = memo.memoCategory === 'SALES_RETURN'
+                        ? (newBalance <= 0)
+                        : (newBalance <= 0 || (newRemainingGrams !== null && newRemainingGrams.lte(0.0001)));
 
                     await tx.creditMemo.update({
                         where: { id: memo.id },
@@ -1184,8 +1427,24 @@ const createOrder = async (orderData) => {
                             balance: newBalance,
                             remainingGrams: newRemainingGrams !== null ? Number(newRemainingGrams.toFixed(4)) : null,
                             remainingPureGrams: newRemainingPureGrams !== null ? Number(newRemainingPureGrams.toFixed(4)) : null,
-                            status: (newBalance <= 0 || (newRemainingGrams !== null && newRemainingGrams.lte(0.0001))) ? 'applied' : 'active'
+                            goldCreditBalance: Number(newGoldBal.toFixed(2)),
+                            diamondCreditBalance: Number(newDiaBal.toFixed(2)),
+                            makingCreditBalance: Number(newMakingBal.toFixed(2)),
+                            taxCreditBalance: Number(newTaxBal.toFixed(2)),
+                            ...(updatedReturnMetadata ? { returnMetadata: updatedReturnMetadata } : {}),
+                            version: { increment: 1 },
+                            status: isDepleted ? 'applied' : 'active'
                         }
+                    });
+
+                    creditMemoRedemptionCreates.push({
+                        creditMemoId: memo.id,
+                        redeemedAmount: parsedAmount,
+                        goldCreditUsed: Number(goldUsedAmt.toFixed(2)),
+                        nonGoldCreditUsed: Number(nonGoldUsedAmt.toFixed(2)),
+                        consumedGrams: Number(gramsConsumed.toFixed(4)),
+                        consumedPureGrams: Number(pureGramsConsumed.toFixed(4)),
+                        status: 'APPLIED'
                     });
 
                     // Store reference for invoice re-printing with grams and locked rate details (deduplicating existing notes)
@@ -1201,6 +1460,95 @@ const createOrder = async (orderData) => {
                     }
                 }
             }
+        }
+
+        // 3b. Prepare authoritative per-item billing snapshots for 7-day return rate protection
+        const orderDiscountTotal = Number(orderData.discount || orderData.discountTotal || 0);
+        const rawItemsSubtotalSum = (orderData.items || []).reduce((acc, it) => {
+            const sub = Number(it.calculatedPrice?.subtotal ?? it.subtotal ?? ((Number(it.price || 0) / 1.03) * (Number(it.quantity) || 1)));
+            return acc + sub;
+        }, 0);
+
+        const preparedOrderItemRows = [];
+        for (const item of orderData.items || []) {
+            const prodId = item.product || item.productId;
+            const qty = Number(item.quantity) || 1;
+            const dbProd = await tx.product.findUnique({
+                where: { id: prodId },
+                include: { metalDetails: true, stoneDetails: true }
+            });
+            const cp = item.calculatedPrice || {};
+            const metalType = dbProd?.metalDetails?.metalType || item.metalType || null;
+            const purity = dbProd?.metalDetails?.purity || item.purity || null;
+            const unitGrossWeight = Number(dbProd?.metalDetails?.grossWeight || item.grossWeight || 0);
+            const unitNetWeight = Number(dbProd?.metalDetails?.netWeight || item.netWeight || 0);
+            const stoneDetails = Array.isArray(dbProd?.stoneDetails) ? dbProd.stoneDetails : [];
+            const unitStoneWeight = stoneDetails.reduce((s, st) => s + Number(st.netWeight || 0), 0);
+            const unitDiaCarat = stoneDetails
+                .filter(st => String(st.stoneType || '').toLowerCase() === 'diamond')
+                .reduce((s, st) => s + (st.carat ? parseFloat(st.carat) : Number(st.netWeight || 0) / 0.2), 0);
+
+            // Authoritative rate at billing time (never use live rates later on returns!)
+            let billingMetalRate = Number(cp.currentPurityRate || cp.rateUsed || item.goldRateAtTime || item.metalRate || orderData.metalRate || orderData.currentRate || 0);
+            if (billingMetalRate <= 0 && metalType && purity) {
+                const rateDoc = await tx.goldRate.findFirst({
+                    where: { metal: String(metalType).toLowerCase(), purity: { equals: purity, mode: 'insensitive' } },
+                    orderBy: [{ effectiveDate: 'desc' }, { createdAt: 'desc' }]
+                });
+                if (rateDoc) billingMetalRate = Number(rateDoc.ratePerGram);
+            }
+
+            const metalValue = Number(cp.metalValue ?? item.metalValue ?? (unitNetWeight * billingMetalRate * qty));
+            const stoneVal = Number(cp.stoneValue ?? item.stoneValue ?? (Number(dbProd?.stoneCharges || 0) * qty));
+            const hasDiamond = unitDiaCarat > 0 || stoneDetails.some(s => String(s.stoneType || '').toLowerCase() === 'diamond');
+            const diamondValue = cp.diamondValue !== undefined ? Number(cp.diamondValue) : (hasDiamond ? stoneVal : 0);
+            const otherStoneValue = cp.otherStoneValue !== undefined ? Number(cp.otherStoneValue) : (hasDiamond ? 0 : stoneVal);
+            const makingCharges = Number(cp.originalMakingCharge ?? cp.makingCharge ?? item.makingCharge ?? (Number(dbProd?.makingCharges || 0) * (dbProd?.makingChargeType === 'per_gram' ? unitNetWeight : 1) * qty));
+            const makingDiscount = Number(cp.discountAmount ?? item.discount ?? 0);
+            const itemSub = Number(cp.subtotal ?? item.subtotal ?? ((Number(item.price || 0) / 1.03) * qty));
+            const invDiscShare = rawItemsSubtotalSum > 0 ? Number(((itemSub / rawItemsSubtotalSum) * orderDiscountTotal).toFixed(2)) : 0;
+            const gstRate = Number(dbProd?.gstRate || 3);
+            const taxAmount = Number(cp.gst ?? item.taxAmount ?? Number(((Math.max(0, itemSub - invDiscShare) * gstRate) / 100).toFixed(2)));
+            const totalPrice = Number(item.totalAmount ?? (Number(item.price || 0) * qty));
+
+            preparedOrderItemRows.push({
+                productId: prodId,
+                quantity: qty,
+                unitPrice: Number(item.price || 0),
+                metalRate: billingMetalRate,
+                discount: Number(item.discount || 0),
+                taxAmount,
+                totalPrice,
+                metalType,
+                purity,
+                grossWeight: Number((unitGrossWeight * qty).toFixed(3)),
+                netWeight: Number((unitNetWeight * qty).toFixed(3)),
+                stoneWeight: Number((unitStoneWeight * qty).toFixed(3)),
+                billingMetalRate,
+                metalValue: Number(metalValue.toFixed(2)),
+                diamondCarat: Number((unitDiaCarat * qty).toFixed(3)),
+                diamondValue: Number(diamondValue.toFixed(2)),
+                otherStoneValue: Number(otherStoneValue.toFixed(2)),
+                makingCharges: Number(makingCharges.toFixed(2)),
+                makingDiscount: Number(makingDiscount.toFixed(2)),
+                additionalCharges: Number(item.additionalCharges || 0),
+                invoiceDiscountShare: invDiscShare,
+                gstRate,
+                pricingSnapshot: {
+                    unitGrossWeight,
+                    unitNetWeight,
+                    unitStoneWeight,
+                    unitDiaCarat,
+                    wastage: Number(dbProd?.wastage || 0),
+                    makingChargeType: dbProd?.makingChargeType || 'per_gram',
+                    unitMakingCharge: Number(cp.unitMakingCharge || dbProd?.makingCharges || 0),
+                    rateUsed: Number(cp.rateUsed || billingMetalRate),
+                    currentPurityRate: Number(cp.currentPurityRate || billingMetalRate),
+                    rateLock: cp.rateLock || null,
+                    schemeLock: cp.schemeLock || null,
+                    stoneDetailsSnapshot: stoneDetails
+                }
+            });
         }
 
         const order = await tx.pOSOrder.create({
@@ -1222,15 +1570,7 @@ const createOrder = async (orderData) => {
                 status: 'completed',
                 notes: orderData.notes,
                 items: {
-                    create: orderData.items.map(item => ({
-                        productId: item.product,
-                        quantity: Number(item.quantity) || 1,
-                        unitPrice: item.price || 0,
-                        metalRate: item.goldRateAtTime || item.metalRate || orderData.metalRate || orderData.currentRate || 0,
-                        discount: item.discount || 0,
-                        taxAmount: item.taxAmount || 0,
-                        totalPrice: item.totalAmount || 0
-                    }))
+                    create: preparedOrderItemRows
                 }
             },
             include: {
@@ -1250,6 +1590,16 @@ const createOrder = async (orderData) => {
             }
         });
 
+        // Persist relational CreditMemoRedemption audit records
+        if (creditMemoRedemptionCreates.length > 0) {
+            await tx.creditMemoRedemption.createMany({
+                data: creditMemoRedemptionCreates.map(r => ({
+                    ...r,
+                    posOrderId: order.id
+                }))
+            });
+        }
+
         // Link Scheme Redemption to Order
         if (redeemedSchemeIds.length > 0) {
             for (const rSchemeId of redeemedSchemeIds) {
@@ -1263,7 +1613,7 @@ const createOrder = async (orderData) => {
         // 5. Process Items
         for (const item of order.items) {
             // Centralized Stock Update & Audit Logging
-            await inventoryService.updateStock(item.productId, -item.quantity, {
+            const stockRes = await inventoryService.updateStock(item.productId, -item.quantity, {
                 type: 'sale',
                 action: 'ITEM_SOLD',
                 referenceId: order.id,
@@ -1272,12 +1622,11 @@ const createOrder = async (orderData) => {
                 tx
             });
 
-            // Update product status to 'sold'
+            // Only mark 'sold' when stock hits 0; keep 'active' when stock remains
             await tx.product.update({
                 where: { id: item.productId },
                 data: {
-                    status: 'sold',
-                    // Note: sales field not explicitly defined in Prisma, skipping it if not present
+                    status: stockRes.afterQuantity > 0 ? 'active' : 'sold'
                 }
             });
         }
@@ -1821,154 +2170,38 @@ const getStoreAnalytics = async (shop_id, startDate, endDate, includeOnline = fa
 };
 
 const processReturn = async (orderId, returnData, performedBy) => {
-    return await prisma.$transaction(async (tx) => {
-        const order = await tx.pOSOrder.findUnique({
-            where: { id: orderId },
-            include: {
-                staff: { select: { name: true } },
-                customer: { select: { id: true, name: true, phone: true, email: true, addresses: true } },
-                items: {
-                    include: {
-                        product: {
-                            include: {
-                                metalDetails: true,
-                                stoneDetails: true,
-                                images: true
-                            }
-                        }
-                    }
-                }
-            }
-        });
+    const salesReturnService = require('../sales-return/salesReturn.service');
+    const order = await prisma.pOSOrder.findUnique({
+        where: { id: orderId },
+        select: { id: true, storeId: true, customerId: true }
+    });
+    if (!order) throw ApiError.notFound('Order not found');
 
-        if (!order) throw new Error('Order not found');
-        if (order.status === 'REFUNDED') throw new Error('Order is already fully refunded');
+    const idempotencyKey = returnData.idempotencyKey || `legacy_${orderId}_${Date.now()}`;
+    const result = await salesReturnService.createReturn({
+        idempotencyKey,
+        channel: 'POS',
+        orderId: order.id,
+        customerId: returnData.customerId || order.customerId,
+        storeId: returnData.storeId || order.storeId,
+        refundMethod: returnData.refundMethod || 'CREDIT_MEMO',
+        approveInspectionNow: Boolean(returnData.approveInspectionNow),
+        notes: returnData.notes,
+        overrideReason: returnData.overrideReason,
+        managerOverride: returnData.managerOverride,
+        items: (returnData.items || []).map(i => ({
+            orderItemId: i.orderItemId || i.itemId,
+            returnMode: i.returnMode || 'FULL',
+            returnedQty: i.returnedQty,
+            returnedNetWeight: i.returnedNetWeight,
+            returnedDiamondCarat: i.returnedDiamondCarat,
+            condition: i.condition || 'GOOD',
+            deductionAmount: i.deductionAmount || 0,
+            inspectionNotes: i.reason || i.inspectionNotes
+        }))
+    }, { id: performedBy }, returnData.storeId || order.storeId);
 
-        let refundTotal = 0;
-
-        for (const returnItem of returnData.items) {
-            const orderItem = order.items.find(i => i.id === returnItem.itemId);
-            if (!orderItem) throw new Error(`Item ${returnItem.itemId} not found in order`);
-
-            // Check if already returned using notes or additional fields if added to schema
-            // For now assume we process valid items
-            refundTotal += Number(orderItem.totalPrice);
-
-            // Update Stock
-            await inventoryService.updateStock(orderItem.productId, orderItem.quantity, {
-                type: 'adjustment',
-                action: 'RETURN',
-                referenceId: order.id,
-                performedBy: performedBy,
-                notes: `Returned via POS Order #${order.orderNumber}. Reason: ${returnItem.reason}`,
-                tx
-            });
-
-            await tx.product.update({
-                where: { id: orderItem.productId },
-                data: { status: 'qc_pending' }
-            });
-        }
-
-        // Add refund payment tracking (if schema supports it, we skip for now or use notes)
-        const updatedNotes = (order.notes || '') + ` | Refunded ${refundTotal} via ${returnData.refundMethod}`;
-
-        // Accounting
-        if (returnData.refundMethod === 'cash' && cashbookService.updateCashbookOnEventPrisma) {
-            await cashbookService.updateCashbookOnEventPrisma(order.storeId, refundTotal, 'cash', 'refund', tx);
-        } else if (returnData.refundMethod === 'credit') {
-            if (!order.customerId) throw new Error('Customer ID is required for Store Credit refund');
-
-            if (cashbookService.updateCashbookOnEventPrisma) {
-                await cashbookService.updateCashbookOnEventPrisma(order.storeId, refundTotal, 'credit', 'refund', tx);
-            }
-
-            if (ledgerService.recordTransactionPrisma) {
-                await ledgerService.recordTransactionPrisma({
-                    customerId: order.customerId,
-                    type: 'credit',
-                    amount: refundTotal,
-                    transactionType: 'refund',
-                    referenceId: order.id,
-                    referenceModel: 'POSOrder',
-                    notes: `Store credit from returned Order ${order.orderNumber}`,
-                    performedBy: performedBy
-                }, tx);
-            }
-        }
-
-        // Restore Credit Memos and Schemes if original order used them
-        if (order.notes && typeof order.notes === 'string') {
-            const parts = order.notes.split('||');
-            for (const part of parts) {
-                if (part.startsWith('PAYMENT_REF:credit_memo:')) {
-                    const sub = part.split(':');
-                    const memoId = sub[2];
-                    const restoredAmount = Number(sub[3] || 0);
-                    const gramsIdx = sub.indexOf('GRAMS');
-                    const restoredGrams = gramsIdx !== -1 ? Number(sub[gramsIdx + 1] || 0) : 0;
-                    const purityIdx = sub.indexOf('PURITY');
-                    const purity = purityIdx !== -1 ? sub[purityIdx + 1] : '22K';
-
-                    const memo = await tx.creditMemo.findFirst({
-                        where: { OR: [{ memoId }, { id: memoId }] }
-                    });
-                    if (memo) {
-                        const updatedBalance = Number((Number(memo.balance) + restoredAmount).toFixed(2));
-                        let updatedGrams = memo.remainingGrams !== null ? Number((Number(memo.remainingGrams) + restoredGrams).toFixed(4)) : null;
-                        let updatedPureGrams = memo.remainingPureGrams !== null ? Number((Number(memo.remainingPureGrams) + toPureGoldGrams(restoredGrams, purity)).toFixed(4)) : null;
-
-                        await tx.creditMemo.update({
-                            where: { id: memo.id },
-                            data: {
-                                balance: updatedBalance,
-                                remainingGrams: updatedGrams,
-                                remainingPureGrams: updatedPureGrams,
-                                status: 'active'
-                            }
-                        });
-                    }
-                } else if (part.startsWith('PAYMENT_REF:scheme:')) {
-                    const sub = part.split(':');
-                    const schemeId = sub[2];
-                    const gramsIdx = sub.indexOf('GRAMS');
-                    const gramsDebited = gramsIdx !== -1 ? Number(sub[gramsIdx + 1] || 0) : 0;
-
-                    const scheme = await tx.scheme.findFirst({
-                        where: { OR: [{ id: schemeId }, { schemeId }] }
-                    });
-                    if (scheme) {
-                        const updatedRedeemedGrams = Math.max(0, Number((Number(scheme.redeemedGrams || 0) - gramsDebited).toFixed(4)));
-                        await tx.scheme.update({
-                            where: { id: scheme.id },
-                            data: {
-                                redeemedGrams: updatedRedeemedGrams,
-                                status: updatedRedeemedGrams > 0 ? 'partially_redeemed' : 'active'
-                            }
-                        });
-                        await tx.schemeActivityLog.create({
-                            data: {
-                                schemeId: scheme.id,
-                                action: 'RETURN_REVERSAL',
-                                description: `Order ${order.orderNumber} returned. Restored ${gramsDebited}g to scheme.`,
-                                performedById: performedBy
-                            }
-                        });
-                    }
-                }
-            }
-        }
-
-        const updatedOrder = await tx.pOSOrder.update({
-            where: { id: order.id },
-            data: {
-                status: 'PARTIALLY_REFUNDED', // Simplified
-                notes: updatedNotes
-            }
-        });
-
-        return updatedOrder;
-    }, { maxWait: 10000, timeout: 30000 });
+    return result.salesReturn;
 };
 
 const updateOrder = async (orderId, orderData) => {
@@ -2098,6 +2331,91 @@ const checkUtrAvailability = async (utr) => {
     return { isAvailable: true, message: 'UTR number is available and valid.' };
 };
 
+/**
+ * Restore exact CreditMemo balances, remainingGrams, and per-purity buckets when
+ * a subsequent POS purchase is fully or partially cancelled (Scenario 10.17 & 10.18).
+ */
+const reverseCreditMemoRedemptionsForOrder = async (posOrderId, ratio = 1, externalTx = null) => {
+    const exec = async (tx) => {
+        const clampedRatio = Math.min(1, Math.max(0, Number(ratio) || 0));
+        if (clampedRatio <= 0) return [];
+
+        const redemptions = await tx.creditMemoRedemption.findMany({
+            where: { posOrderId, status: 'APPLIED' }
+        });
+        if (!redemptions || redemptions.length === 0) return [];
+
+        const restored = [];
+        for (const red of redemptions) {
+            await tx.$queryRaw`SELECT id FROM "CreditMemo" WHERE id = ${red.creditMemoId} FOR UPDATE`;
+            const memo = await tx.creditMemo.findUnique({ where: { id: red.creditMemoId } });
+            if (!memo) continue;
+
+            const restoreAmt = roundTo2(Number(red.redeemedAmount || 0) * clampedRatio);
+            const restoreGoldAmt = roundTo2(Number(red.goldCreditUsed || 0) * clampedRatio);
+            const restoreNonGoldAmt = roundTo2(Number(red.nonGoldCreditUsed || 0) * clampedRatio);
+            const restoreGrams = roundTo4(Number(red.consumedGrams || 0) * clampedRatio);
+            const restorePureGrams = roundTo4(Number(red.consumedPureGrams || 0) * clampedRatio);
+
+            const nextBalance = Math.min(Number(memo.originalAmount || 0), roundTo2(Number(memo.balance || 0) + restoreAmt));
+            const nextRemGrams = memo.remainingGrams !== null
+                ? Math.min(Number(memo.lockedGrams || nextBalance), roundTo4(Number(memo.remainingGrams || 0) + restoreGrams))
+                : null;
+            const nextRemPure = memo.remainingPureGrams !== null
+                ? Math.min(Number(memo.lockedPureGrams || 999999), roundTo4(Number(memo.remainingPureGrams || 0) + restorePureGrams))
+                : null;
+
+            let updatedReturnMetadata = memo.returnMetadata || undefined;
+            if (memo.memoCategory === 'SALES_RETURN' && memo.returnMetadata && Array.isArray(memo.returnMetadata.purityBuckets)) {
+                let gramsToRestore = restoreGrams;
+                const nextBuckets = memo.returnMetadata.purityBuckets.map(b => {
+                    const maxG = Number(b.grams || 0);
+                    const curG = Number(b.remainingGrams ?? 0);
+                    const gap = Math.max(0, maxG - curG);
+                    if (gramsToRestore > 0 && gap > 0) {
+                        const addG = Math.min(gap, gramsToRestore);
+                        gramsToRestore = roundTo4(gramsToRestore - addG);
+                        const addA = roundTo2(addG * Number(b.rate || 0));
+                        return {
+                            ...b,
+                            remainingGrams: roundTo4(curG + addG),
+                            remainingAmount: Math.min(Number(b.amount || 0), roundTo2(Number(b.remainingAmount ?? 0) + addA))
+                        };
+                    }
+                    return b;
+                });
+                updatedReturnMetadata = { ...memo.returnMetadata, purityBuckets: nextBuckets };
+            }
+
+            await tx.creditMemo.update({
+                where: { id: memo.id },
+                data: {
+                    balance: nextBalance,
+                    remainingGrams: nextRemGrams,
+                    remainingPureGrams: nextRemPure,
+                    goldCreditBalance: roundTo2(Number(memo.goldCreditBalance || 0) + restoreGoldAmt),
+                    makingCreditBalance: roundTo2(Number(memo.makingCreditBalance || 0) + restoreNonGoldAmt),
+                    ...(updatedReturnMetadata ? { returnMetadata: updatedReturnMetadata } : {}),
+                    version: { increment: 1 },
+                    status: nextBalance > 0 ? 'active' : memo.status
+                }
+            });
+
+            if (clampedRatio >= 0.9999) {
+                await tx.creditMemoRedemption.update({
+                    where: { id: red.id },
+                    data: { status: 'REVERSED' }
+                });
+            }
+
+            restored.push({ memoId: memo.memoId, restoredAmount: restoreAmt, restoredGrams: restoreGrams });
+        }
+        return restored;
+    };
+
+    return externalTx ? exec(externalTx) : prisma.$transaction(exec);
+};
+
 module.exports = {
     createOrder,
     updateOrder,
@@ -2106,5 +2424,6 @@ module.exports = {
     getStoreAnalytics,
     processReturn,
     calculateCartPrice,
-    checkUtrAvailability
+    checkUtrAvailability,
+    reverseCreditMemoRedemptionsForOrder
 };
