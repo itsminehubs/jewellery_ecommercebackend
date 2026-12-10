@@ -231,6 +231,10 @@ const updateOrderStatus = async (orderId, status, note = '') => {
     });
 
     if (['cancelled', 'refunded'].includes(status.toLowerCase()) && !['cancelled', 'refunded'].includes(posOrder.status.toLowerCase())) {
+      const posOrderService = require('../pos-order/pos-order.service');
+      if (posOrderService.reverseCreditMemoRedemptionsForOrder) {
+        await posOrderService.reverseCreditMemoRedemptionsForOrder(orderId, 1);
+      }
       const inventoryService = require('../product/inventory.service');
       const posItems = await prisma.pOSOrderItem.findMany({ where: { posOrderId: orderId } });
       for (const item of posItems) {
@@ -238,7 +242,7 @@ const updateOrderStatus = async (orderId, status, note = '') => {
           type: 'refund',
           action: 'POS_RETURN',
           referenceId: orderId,
-          performedBy: 'ADMIN',
+          performedBy: posOrder.staffId,
           notes: `POS Order ${status}`
         });
       }
@@ -869,6 +873,10 @@ const deleteOrder = async (orderId, adminId) => {
     include: { items: true }
   });
   if (posOrder) {
+    const posOrderService = require('../pos-order/pos-order.service');
+    if (posOrderService.reverseCreditMemoRedemptionsForOrder) {
+      await posOrderService.reverseCreditMemoRedemptionsForOrder(orderId, 1);
+    }
     await restoreCreditMemos(posOrder.notes);
     for (const item of posOrder.items) {
       if (item.productId) {

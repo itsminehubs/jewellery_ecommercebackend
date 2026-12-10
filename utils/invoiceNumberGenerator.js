@@ -218,11 +218,50 @@ async function generateSchemeNumber(tx = defaultPrisma) {
     return candidate;
 }
 
+/**
+ * Generates sequential sales return voucher CS-RET-001, CS-RET-002, etc.
+ */
+async function generateReturnNumber(tx = defaultPrisma) {
+    const existing = await tx.salesReturn.findMany({
+        where: { returnNumber: { startsWith: 'CS-RET-' } },
+        select: { returnNumber: true }
+    });
+
+    let maxNum = 0;
+    const regex = /^CS-RET-(\d+)$/;
+    for (const item of existing) {
+        const match = regex.exec(item.returnNumber);
+        if (match) {
+            const val = parseInt(match[1], 10);
+            if (!isNaN(val) && val > maxNum) {
+                maxNum = val;
+            }
+        }
+    }
+
+    let nextNum = maxNum + 1;
+    let isUnique = false;
+    let candidate = '';
+
+    while (!isUnique) {
+        candidate = `CS-RET-${nextNum.toString().padStart(3, '0')}`;
+        const exists = await tx.salesReturn.findUnique({ where: { returnNumber: candidate }, select: { id: true } });
+        if (!exists) {
+            isUnique = true;
+        } else {
+            nextNum++;
+        }
+    }
+
+    return candidate;
+}
+
 module.exports = {
     generateInvoiceNumber,
     generateCreditMemoNumber,
     generateRepairVoucherNumber,
     generateImitationOrderNumber,
-    generateSchemeNumber
+    generateSchemeNumber,
+    generateReturnNumber
 };
 
