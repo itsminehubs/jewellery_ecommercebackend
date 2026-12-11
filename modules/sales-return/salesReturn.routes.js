@@ -17,6 +17,10 @@ router.put('/policy', checkAnyPermission([PERMISSIONS.CONFIGURE_GLOBAL_SETTINGS,
 router.get('/lookup-invoice', checkAnyPermission([PERMISSIONS.POS_BILLING, PERMISSIONS.ORDER_REFUND, PERMISSIONS.ORDER_VIEW_ALL, PERMISSIONS.ORDER_VIEW_STORE]), controller.lookupInvoice);
 router.post('/preview', checkAnyPermission([PERMISSIONS.POS_BILLING, PERMISSIONS.ORDER_REFUND]), validate(validation.previewReturn), controller.previewReturn);
 
+// Management OTP authorization for returns beyond 7-day policy
+router.post('/send-management-otp', checkAnyPermission([PERMISSIONS.POS_BILLING, PERMISSIONS.ORDER_REFUND]), validate(validation.sendManagementOtp), controller.sendManagementOtp);
+router.post('/verify-management-otp', checkAnyPermission([PERMISSIONS.POS_BILLING, PERMISSIONS.ORDER_REFUND]), validate(validation.verifyManagementOtp), controller.verifyManagementOtp);
+
 // Create & List Returns
 router.get('/', checkAnyPermission([PERMISSIONS.POS_BILLING, PERMISSIONS.ORDER_REFUND, PERMISSIONS.ORDER_VIEW_ALL, PERMISSIONS.ORDER_VIEW_STORE]), controller.getReturns);
 router.post('/', checkAnyPermission([PERMISSIONS.POS_BILLING, PERMISSIONS.ORDER_REFUND]), validate(validation.createReturn), controller.createReturn);
