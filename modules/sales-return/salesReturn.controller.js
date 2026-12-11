@@ -51,6 +51,16 @@ const cancelReturn = asyncHandler(async (req, res) => {
     ApiResponse.success(cancelled, 'Sales Return cancelled and reversed').send(res);
 });
 
+const sendManagementOtp = asyncHandler(async (req, res) => {
+    const result = await salesReturnService.requestReturnManagementOtp(req.body, req.user);
+    ApiResponse.success(result, 'Management authorization OTP sent successfully').send(res);
+});
+
+const verifyManagementOtp = asyncHandler(async (req, res) => {
+    const result = await salesReturnService.verifyReturnManagementOtp(req.body, req.user);
+    ApiResponse.success(result, 'Management authorization OTP verified').send(res);
+});
+
 const getReturns = asyncHandler(async (req, res) => {
     const storeId = req.query.storeId || req.headers['x-shop-id'] || null;
     const result = await salesReturnService.getReturns({
@@ -73,6 +83,8 @@ module.exports = {
     createReturn,
     inspectReturn,
     cancelReturn,
+    sendManagementOtp,
+    verifyManagementOtp,
     getReturns,
     getReturnById
 };
