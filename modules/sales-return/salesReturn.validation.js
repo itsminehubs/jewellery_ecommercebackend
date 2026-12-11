@@ -44,6 +44,7 @@ const createReturn = {
         approveInspectionNow: Joi.boolean().default(false),
         notes: Joi.string().allow('', null).optional(),
         overrideReason: Joi.string().allow('', null).optional(),
+        managementOtp: Joi.string().allow('', null).optional(),
         managerOverride: Joi.object({
             phoneOrEmail: Joi.string().required(),
             password: Joi.string().required()
@@ -87,10 +88,33 @@ const updatePolicy = {
     })
 };
 
+const sendManagementOtp = {
+    body: Joi.object({
+        orderId: Joi.string().optional(),
+        posOrderId: Joi.string().optional(),
+        onlineOrderId: Joi.string().optional(),
+        orderNumber: Joi.string().optional(),
+        channel: Joi.string().valid('POS', 'ONLINE').default('POS')
+    }).or('orderId', 'posOrderId', 'onlineOrderId', 'orderNumber')
+};
+
+const verifyManagementOtp = {
+    body: Joi.object({
+        orderId: Joi.string().optional(),
+        posOrderId: Joi.string().optional(),
+        onlineOrderId: Joi.string().optional(),
+        orderNumber: Joi.string().optional(),
+        channel: Joi.string().valid('POS', 'ONLINE').default('POS'),
+        otp: Joi.string().min(4).max(12).required()
+    }).or('orderId', 'posOrderId', 'onlineOrderId', 'orderNumber')
+};
+
 module.exports = {
     previewReturn,
     createReturn,
     inspectReturn,
     cancelReturn,
-    updatePolicy
+    updatePolicy,
+    sendManagementOtp,
+    verifyManagementOtp
 };

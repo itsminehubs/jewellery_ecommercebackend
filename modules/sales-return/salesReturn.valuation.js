@@ -352,15 +352,19 @@ const aggregateReturnCreditMemoSpec = (evaluatedItems) => {
         }
     }
 
-    // Build independent per-purity buckets WITHOUT forcing 14K/18K into 22K normalization
+    // Always normalize returned gold into 22K Gold Hold + 24K Pure Gold
+    // (exact same 22K benchmark & cross-purity deduction logic as ADVANCE Credit Memos),
+    // while strictly preserving each item's original billing-date valuation.
     const purityBuckets = Array.from(purityBucketsMap.values()).map(b => {
         const grams = round4(b.grams);
         const amount = round2(b.amount);
         const rate = b.grams.gt(0) ? round2(b.amount.dividedBy(b.grams)) : 0;
+        const normalized22kGrams = round4(toPureGoldGrams(grams, b.purity) * (24 / 22));
         return {
             purity: b.purity,
             grams,
             remainingGrams: grams,
+            normalized22kGrams,
             rate,
             amount,
             remainingAmount: amount
@@ -373,19 +377,11 @@ const aggregateReturnCreditMemoSpec = (evaluatedItems) => {
     let lockedGrams = 0;
     const lockedPureGrams = round4(totalPureGoldGrams);
 
-    if (purityBuckets.length > 0) {
+    if (lockedPureGrams > 0 && goldCreditAmount.gt(0)) {
         isRateLocked = true;
-        if (purityBuckets.length === 1) {
-            // Single purity (14K, 18K, or 22K): keep exact original purity and billing rate
-            referencePurity = purityBuckets[0].purity;
-            lockedGrams = purityBuckets[0].grams;
-            lockedGoldRate = purityBuckets[0].rate;
-        } else {
-            // Multiple purities (e.g. 14K+18K+22K): preserve independent buckets, do NOT normalize to 22K
-            referencePurity = purityBuckets.map(b => b.purity).join('+');
-            lockedGrams = round4(purityBuckets.reduce((s, b) => s + b.grams, 0));
-            lockedGoldRate = lockedGrams > 0 ? round2(goldCreditAmount.dividedBy(lockedGrams)) : 0;
-        }
+        referencePurity = '22K';
+        lockedGrams = round4(totalPureGoldGrams.times(24).dividedBy(22));
+        lockedGoldRate = lockedGrams > 0 ? round2(goldCreditAmount.dividedBy(lockedGrams)) : 0;
     }
 
     const totalTax = round2(taxAdjustmentAmount);

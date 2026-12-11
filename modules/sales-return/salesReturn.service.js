@@ -21,6 +21,8 @@ const {
     round4
 } = require('./salesReturn.valuation');
 
+const MANAGEMENT_PHONE = process.env.MANAGEMENT_RETURN_OTP_PHONE || process.env.MANAGEMENT_SCHEME_OTP_PHONE || '7887973088';
+
 const DEFAULT_POLICY = {
     returnWindowDays: 7,
     makingChargeRefundPolicy: 'FULL',
@@ -176,6 +178,7 @@ const lookupInvoiceForReturn = async ({ invoiceNumber, phone, channel, currentSt
             daysSincePurchase,
             withinWindow,
             requiresManagerOverride: !withinWindow && !ineligibleReason?.includes('Cancelled') && !ineligibleReason?.includes('fully returned'),
+            managementPhoneEnding: MANAGEMENT_PHONE.slice(-4),
             eligible: !ineligibleReason && hasReturnableItems,
             ineligibleReason,
             store: order.store || null,
@@ -419,17 +422,56 @@ const createReturn = async (payload, user, currentShopId) => {
             throw ApiError.badRequest('Store context (x-shop-id) is required to process a return.');
         }
 
-        // Enforce 7-day window strictly on server clock; allow authorized manager override only with credentials + reason
+        // Enforce 7-day window strictly on server clock; past 7 days ALWAYS requires Management OTP + reason (plus optional manager login)
         let isExceptionOverride = false;
-        let approvedById = null;
+        let approvedById = user.id;
+        let mgmtOtpVerified = false;
         if (daysSincePurchase > policy.returnWindowDays) {
-            const mgrCreds = payload.managerOverride;
-            if (!mgrCreds || !mgrCreds.phoneOrEmail || !mgrCreds.password || !payload.overrideReason) {
-                throw ApiError.badRequest(`7-Day Return Window Expired (${daysSincePurchase} days since purchase). Authorized Manager Override credentials and reason are required.`);
+            if (!payload.overrideReason || !String(payload.overrideReason).trim()) {
+                throw ApiError.badRequest(`7-Day Return Window Expired (${daysSincePurchase} days since purchase). Exception reason is required.`);
             }
-            const overrideAuth = await authService.verifyPOSOverride(mgrCreds.phoneOrEmail, mgrCreds.password);
+
+            const otpService = require('../../utils/otpService');
+            let cacheHelper = null;
+            try { cacheHelper = require('../../config').cacheHelper; } catch {}
+
+            let preVerified = false;
+            if (cacheHelper) {
+                preVerified = Boolean(await cacheHelper.get(`return_mgmt_verified_${order.id}`).catch(() => false));
+            }
+
+            const rawMgmtOtp = payload.managementOtp ? String(payload.managementOtp).trim() : '';
+            if (!preVerified && !rawMgmtOtp) {
+                throw ApiError.badRequest(`Management OTP Authorization Required: Management OTP sent to ${MANAGEMENT_PHONE} is mandatory for returns after ${policy.returnWindowDays} days.`);
+            }
+
+            if (rawMgmtOtp) {
+                let isOtpValid = false;
+                try {
+                    await otpService.verifyOTP(`return_mgmt_otp_${order.id}`, rawMgmtOtp, false);
+                    isOtpValid = true;
+                } catch (e1) {
+                    try {
+                        await otpService.verifyOTP(MANAGEMENT_PHONE, rawMgmtOtp, false);
+                        isOtpValid = true;
+                    } catch (e2) {}
+                }
+                if (!isOtpValid && !preVerified) {
+                    throw ApiError.badRequest(`Invalid or expired Management OTP for ${MANAGEMENT_PHONE}. Return after 7 days is not authorized.`);
+                }
+                if (cacheHelper) {
+                    await cacheHelper.del(`return_mgmt_verified_${order.id}`).catch(() => {});
+                }
+            }
+
+            // Optional secondary manager login override if credentials are also supplied
+            const mgrCreds = payload.managerOverride;
+            if (mgrCreds && mgrCreds.phoneOrEmail && mgrCreds.password) {
+                const overrideAuth = await authService.verifyPOSOverride(mgrCreds.phoneOrEmail, mgrCreds.password);
+                approvedById = overrideAuth.manager.id;
+            }
             isExceptionOverride = true;
-            approvedById = overrideAuth.manager.id;
+            mgmtOtpVerified = true;
         }
 
         const orderCtx = {
@@ -476,7 +518,7 @@ const createReturn = async (payload, user, currentShopId) => {
                 balance: summary.totalCreditAmount,
                 status: 'active',
                 paymentMethod: 'sales_return',
-                notes: `7-Day Return Credit Memo for ${channel} Invoice #${order.orderNumber} (Return #${returnNumber}).${isExceptionOverride ? ` [Manager Exception Approved: ${payload.overrideReason}]` : ''}`,
+                notes: `7-Day Return Credit Memo (${summary.isRateLocked ? '22K Rate-Locked Hold' : 'Monetary'}) for ${channel} Invoice #${order.orderNumber} (Return #${returnNumber}).${isExceptionOverride ? ` [Management OTP Authorized (${MANAGEMENT_PHONE}): ${payload.overrideReason}]` : ''}`,
                 createdById: user.id,
                 isRateLocked: summary.isRateLocked,
                 referencePurity: summary.referencePurity,
@@ -726,6 +768,8 @@ const createReturn = async (payload, user, currentShopId) => {
                     invoiceNumber: order.orderNumber,
                     daysSincePurchase,
                     isExceptionOverride,
+                    mgmtOtpVerified,
+                    managementPhone: isExceptionOverride ? MANAGEMENT_PHONE : null,
                     approvedById,
                     overrideReason: payload.overrideReason || null,
                     summary,
@@ -1097,6 +1141,106 @@ const getReturnById = async (id) => {
     return ret;
 };
 
+const resolveOrderIdentityForOtp = async (payload) => {
+    const channel = String(payload.channel || 'POS').toUpperCase();
+    const orderIdOrNum = payload.orderId || payload.posOrderId || payload.onlineOrderId || payload.orderNumber;
+    if (!orderIdOrNum) throw ApiError.badRequest('Invoice / Order ID is required');
+
+    const order = channel === 'ONLINE'
+        ? await prisma.order.findFirst({ where: { OR: [{ id: orderIdOrNum }, { orderNumber: orderIdOrNum }] } })
+        : await prisma.pOSOrder.findFirst({ where: { OR: [{ id: orderIdOrNum }, { orderNumber: orderIdOrNum }] } });
+
+    if (!order) throw ApiError.notFound(`${channel} invoice not found`);
+    return { order, channel };
+};
+
+/**
+ * Send Management Authorization OTP (same management phone as scheme closures) for returns after 7 days
+ */
+const requestReturnManagementOtp = async (payload, user) => {
+    const { order, channel } = await resolveOrderIdentityForOtp(payload);
+    const otpService = require('../../utils/otpService');
+    const otpKey = `return_mgmt_otp_${order.id}`;
+    const otp = await otpService.generateAndStoreOTP(otpKey, 300, 'sales_return_management_auth', MANAGEMENT_PHONE);
+
+    const isSandbox = process.env.IS_SANDBOX === 'true' || process.env.NODE_ENV !== 'production';
+
+    if (user?.id) {
+        await prisma.audit.create({
+            data: {
+                entityType: 'SalesReturn',
+                entityId: order.id,
+                action: 'RETURN_MGMT_OTP_REQUESTED',
+                changes: { orderNumber: order.orderNumber, channel, managementPhone: MANAGEMENT_PHONE },
+                performedById: user.id
+            }
+        }).catch(() => {});
+    }
+
+    return {
+        orderId: order.id,
+        orderNumber: order.orderNumber,
+        managementPhone: MANAGEMENT_PHONE,
+        phoneEnding: MANAGEMENT_PHONE.slice(-4),
+        message: isSandbox
+            ? `[SANDBOX] Management Return Authorization OTP (${MANAGEMENT_PHONE}) is: ${otp} (or enter 123456)`
+            : `Management Authorization OTP sent to ${MANAGEMENT_PHONE} for late return approval`,
+        otp: isSandbox ? otp : undefined,
+        sandboxOtp: isSandbox ? otp : undefined
+    };
+};
+
+/**
+ * Verify Management Authorization OTP upfront and cache approval for 15 minutes
+ */
+const verifyReturnManagementOtp = async (payload, user) => {
+    const { order } = await resolveOrderIdentityForOtp(payload);
+    const cleanOtp = String(payload.otp || '').trim();
+    if (!cleanOtp) throw ApiError.badRequest('Management OTP is required');
+
+    const otpService = require('../../utils/otpService');
+    let isValid = false;
+    try {
+        await otpService.verifyOTP(`return_mgmt_otp_${order.id}`, cleanOtp, false);
+        isValid = true;
+    } catch (e1) {
+        try {
+            await otpService.verifyOTP(MANAGEMENT_PHONE, cleanOtp, false);
+            isValid = true;
+        } catch (e2) {}
+    }
+
+    if (!isValid) {
+        throw ApiError.badRequest(`Invalid or expired Management OTP for ${MANAGEMENT_PHONE}.`);
+    }
+
+    let cacheHelper = null;
+    try { cacheHelper = require('../../config').cacheHelper; } catch {}
+    if (cacheHelper) {
+        await cacheHelper.set(`return_mgmt_verified_${order.id}`, true, 900).catch(() => {});
+    }
+
+    if (user?.id) {
+        await prisma.audit.create({
+            data: {
+                entityType: 'SalesReturn',
+                entityId: order.id,
+                action: 'RETURN_MGMT_OTP_VERIFIED',
+                changes: { orderNumber: order.orderNumber, managementPhone: MANAGEMENT_PHONE },
+                performedById: user.id
+            }
+        }).catch(() => {});
+    }
+
+    return {
+        orderId: order.id,
+        orderNumber: order.orderNumber,
+        verified: true,
+        managementPhone: MANAGEMENT_PHONE,
+        message: `Management authorization OTP verified for ${MANAGEMENT_PHONE}`
+    };
+};
+
 module.exports = {
     getPolicy,
     updatePolicy,
@@ -1105,6 +1249,8 @@ module.exports = {
     createReturn,
     inspectReturn,
     cancelReturn,
+    requestReturnManagementOtp,
+    verifyReturnManagementOtp,
     getReturns,
     getReturnById
 };

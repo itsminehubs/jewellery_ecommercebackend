@@ -485,48 +485,7 @@ const calculateCartPrice = async (items, storeId, lockedGoldRate = null, creditM
             const upperProdPurity = String(productPurity || '').trim().toUpperCase();
 
             for (const memo of activeMemos) {
-                if (memo.memoCategory === 'SALES_RETURN') {
-                    // Exact per-purity rate lock WITHOUT 22K normalization
-                    if (neededExactGrams.lte(0)) continue;
-                    const bucket = (memo.purityBuckets || []).find(
-                        b => b.purity === upperProdPurity && b.remainingGrams.gt(0)
-                    );
-                    if (!bucket) continue;
-
-                    const applyGrams = Decimal.min(bucket.remainingGrams, neededExactGrams);
-                    if (applyGrams.lte(0)) continue;
-
-                    bucket.remainingGrams = Decimal.max(0, bucket.remainingGrams.minus(applyGrams));
-                    bucket.consumedGrams = bucket.consumedGrams.plus(applyGrams);
-                    neededExactGrams = Decimal.max(0, neededExactGrams.minus(applyGrams));
-
-                    const bucketPure = applyGrams.times(prodKarat).dividedBy(24);
-                    neededPureGold = Decimal.max(0, neededPureGold.minus(bucketPure));
-                    memo.availableGrams = Decimal.max(0, memo.availableGrams.minus(applyGrams));
-                    memo.availablePureGold = Decimal.max(0, memo.availablePureGold.minus(bucketPure));
-                    memo.consumedGrams = memo.consumedGrams.plus(applyGrams);
-
-                    const memoPortionValue = applyGrams.times(bucket.rate);
-                    bucket.consumedValue = bucket.consumedValue.plus(memoPortionValue);
-                    bucket.remainingAmount = Decimal.max(0, bucket.remainingAmount.minus(memoPortionValue));
-                    memo.consumedValue = memo.consumedValue.plus(memoPortionValue);
-
-                    lockedPortionValue = lockedPortionValue.plus(memoPortionValue);
-                    appliedProductGrams = appliedProductGrams.plus(applyGrams);
-
-                    itemConsumedBreakdown.push({
-                        memoId: memo.memoId,
-                        referencePurity: bucket.purity,
-                        lockedRate: Number(bucket.rate.toFixed(2)),
-                        effectiveKaratRate: Number(bucket.rate.toFixed(2)),
-                        appliedProductGrams: Number(applyGrams.toFixed(6)),
-                        consumedRefGrams: Number(applyGrams.toFixed(6)),
-                        portionValue: Number(memoPortionValue.toFixed(2))
-                    });
-                    continue;
-                }
-
-                // Existing ADVANCE / GOLD_EXCHANGE pure-gold normalization & cross-purity logic (untouched!)
+                // Unified Purity & 22K Normalization + 24K Pure Gold cross-purity logic for ADVANCE, GOLD_EXCHANGE & SALES_RETURN
                 if (memo.availablePureGold.lte(0) || neededPureGold.lte(0)) continue;
 
                 const fundPureGold = Decimal.min(memo.availablePureGold, neededPureGold);
@@ -535,7 +494,7 @@ const calculateCartPrice = async (items, storeId, lockedGoldRate = null, creditM
                 memo.availablePureGold = Decimal.max(0, memo.availablePureGold.minus(fundPureGold));
                 neededPureGold = Decimal.max(0, neededPureGold.minus(fundPureGold));
 
-                // Converted reference grams from this memo:
+                // Converted reference grams from this memo (22K benchmark for ADVANCE & SALES_RETURN):
                 const refGramsConsumed = Decimal.min(memo.availableGrams, fundPureGold.times(24).dividedBy(memo.refKarat));
                 memo.availableGrams = Decimal.max(0, memo.availableGrams.minus(refGramsConsumed));
                 if (memo.availableGrams.lte(0.0001)) {
@@ -754,17 +713,26 @@ const calculateCartPrice = async (items, storeId, lockedGoldRate = null, creditM
     const cartFinalTotal = cartSubtotal.plus(cartGst);
     let remainingPayableForReturnMemos = new Decimal(cartFinalTotal);
 
+    const hasAnyDiamond = calculatedItems.some(ci => (ci.stoneDetails || []).some(s => String(s.stoneType || '').toLowerCase() === 'diamond') || Number(ci.calculatedPrice?.stoneValue || 0) > 0);
+    const hasAnyGold = calculatedItems.some(ci => String(ci.metalDetails?.metalType || '').toLowerCase() === 'gold');
+
     let totalAdvanceDeduction = new Decimal(0);
     for (const m of activeMemos) {
         let cashDeducted = new Decimal(0);
         if (m.memoCategory === 'SALES_RETURN') {
             // Preserve both rate-locked gold value AND remaining saved diamond/making/tax INR value
-            const goldPortion = Decimal.min(m.balance, m.consumedValue);
+            const memoEligibleForCart = (!hasAnyDiamond || m.redeemableOnDiamond) && (!hasAnyGold || m.redeemableOnGold);
+            const goldPortion = Decimal.min(
+                m.balance,
+                (m.goldCreditBalance && m.goldCreditBalance.gt(0))
+                    ? Decimal.min(m.consumedValue, m.goldCreditBalance)
+                    : m.consumedValue
+            );
             const afterGoldPayable = Decimal.max(0, remainingPayableForReturnMemos.minus(goldPortion));
             const nonGoldAvail = Decimal.max(0, m.balance.minus(goldPortion));
             const nonGoldApplied = m.consumedGrams.gt(0)
                 ? Decimal.min(m.nonGoldCreditBalance.gt(0) ? m.nonGoldCreditBalance : nonGoldAvail, afterGoldPayable)
-                : ((m.redeemableOnDiamond || m.redeemableOnGold) ? Decimal.min(m.balance, afterGoldPayable) : new Decimal(0));
+                : (memoEligibleForCart ? Decimal.min(m.balance, afterGoldPayable) : new Decimal(0));
             cashDeducted = Decimal.min(m.balance, Decimal.min(remainingPayableForReturnMemos, goldPortion.plus(nonGoldApplied)));
             m.goldCreditUsed = Decimal.min(goldPortion, cashDeducted);
             m.nonGoldCreditUsed = Decimal.max(0, cashDeducted.minus(m.goldCreditUsed));
@@ -785,8 +753,6 @@ const calculateCartPrice = async (items, storeId, lockedGoldRate = null, creditM
     }
 
     for (const sm of salesReturnMonetaryMemos) {
-        const hasAnyDiamond = calculatedItems.some(ci => (ci.stoneDetails || []).some(s => String(s.stoneType || '').toLowerCase() === 'diamond') || Number(ci.calculatedPrice?.stoneValue || 0) > 0);
-        const hasAnyGold = calculatedItems.some(ci => String(ci.metalDetails?.metalType || '').toLowerCase() === 'gold');
         const eligible = (!hasAnyDiamond || sm.redeemableOnDiamond) && (!hasAnyGold || sm.redeemableOnGold);
         const applied = eligible ? Decimal.min(sm.balance, remainingPayableForReturnMemos) : new Decimal(0);
         sm.cashAdvanceDeducted = applied;
@@ -1254,7 +1220,9 @@ const createOrder = async (orderData) => {
                     });
 
                     if (!memo) throw new ApiError(404, `Credit Memo #${payment.referenceId} not found.`);
-                    if (memo.status === 'cancelled') throw new ApiError(400, `Credit Memo #${memo.memoId} is cancelled and cannot be redeemed.`);
+                    if (!['active', 'partially_used'].includes(memo.status)) {
+                        throw new ApiError(400, `Credit Memo #${memo.memoId} is ${memo.status} and cannot be redeemed.`);
+                    }
                     if (memo.expiresAt && new Date(memo.expiresAt) < new Date()) {
                         throw new ApiError(400, `Credit Memo #${memo.memoId} has expired.`);
                     }
@@ -1392,31 +1360,7 @@ const createOrder = async (orderData) => {
                         }
                     }
 
-                    // Update per-purity buckets on SALES_RETURN memo without 22K normalization
-                    let updatedReturnMetadata = memo.returnMetadata || undefined;
-                    if (memo.memoCategory === 'SALES_RETURN' && memo.returnMetadata && Array.isArray(memo.returnMetadata.purityBuckets)) {
-                        let remGramsToDeduct = gramsConsumed;
-                        let remGoldAmtToDeduct = goldUsedAmt;
-                        const nextBuckets = memo.returnMetadata.purityBuckets.map(b => {
-                            const bRemGrams = toDecimal(b.remainingGrams ?? b.grams ?? 0);
-                            const bRemAmt = toDecimal(b.remainingAmount ?? b.amount ?? 0);
-                            const bRate = toDecimal(b.rate || 0);
-                            if (remGramsToDeduct.gt(0) && bRemGrams.gt(0)) {
-                                const takeG = Decimal.min(bRemGrams, remGramsToDeduct);
-                                const takeA = Decimal.min(bRemAmt, takeG.times(bRate));
-                                remGramsToDeduct = Decimal.max(0, remGramsToDeduct.minus(takeG));
-                                remGoldAmtToDeduct = Decimal.max(0, remGoldAmtToDeduct.minus(takeA));
-                                return {
-                                    ...b,
-                                    remainingGrams: Number(Decimal.max(0, bRemGrams.minus(takeG)).toFixed(4)),
-                                    remainingAmount: Number(Decimal.max(0, bRemAmt.minus(takeA)).toFixed(2))
-                                };
-                            }
-                            return b;
-                        });
-                        updatedReturnMetadata = { ...memo.returnMetadata, purityBuckets: nextBuckets };
-                    }
-
+                    // Keep unified 22K normalized hold & component tracking synced
                     const isDepleted = memo.memoCategory === 'SALES_RETURN'
                         ? (newBalance <= 0)
                         : (newBalance <= 0 || (newRemainingGrams !== null && newRemainingGrams.lte(0.0001)));
@@ -1431,7 +1375,6 @@ const createOrder = async (orderData) => {
                             diamondCreditBalance: Number(newDiaBal.toFixed(2)),
                             makingCreditBalance: Number(newMakingBal.toFixed(2)),
                             taxCreditBalance: Number(newTaxBal.toFixed(2)),
-                            ...(updatedReturnMetadata ? { returnMetadata: updatedReturnMetadata } : {}),
                             version: { increment: 1 },
                             status: isDepleted ? 'applied' : 'active'
                         }
@@ -2365,27 +2308,25 @@ const reverseCreditMemoRedemptionsForOrder = async (posOrderId, ratio = 1, exter
                 ? Math.min(Number(memo.lockedPureGrams || 999999), roundTo4(Number(memo.remainingPureGrams || 0) + restorePureGrams))
                 : null;
 
-            let updatedReturnMetadata = memo.returnMetadata || undefined;
-            if (memo.memoCategory === 'SALES_RETURN' && memo.returnMetadata && Array.isArray(memo.returnMetadata.purityBuckets)) {
-                let gramsToRestore = restoreGrams;
-                const nextBuckets = memo.returnMetadata.purityBuckets.map(b => {
-                    const maxG = Number(b.grams || 0);
-                    const curG = Number(b.remainingGrams ?? 0);
-                    const gap = Math.max(0, maxG - curG);
-                    if (gramsToRestore > 0 && gap > 0) {
-                        const addG = Math.min(gap, gramsToRestore);
-                        gramsToRestore = roundTo4(gramsToRestore - addG);
-                        const addA = roundTo2(addG * Number(b.rate || 0));
-                        return {
-                            ...b,
-                            remainingGrams: roundTo4(curG + addG),
-                            remainingAmount: Math.min(Number(b.amount || 0), roundTo2(Number(b.remainingAmount ?? 0) + addA))
-                        };
-                    }
-                    return b;
-                });
-                updatedReturnMetadata = { ...memo.returnMetadata, purityBuckets: nextBuckets };
-            }
+            const origBreakdown = memo.returnMetadata?.breakdown || {};
+            const maxGoldBal = Number(origBreakdown.goldCreditAmount ?? memo.originalAmount ?? 999999999);
+            const maxTaxBal = Number(origBreakdown.taxAdjustmentAmount ?? 999999999);
+            const maxMakingBal = Number(origBreakdown.makingCreditAmount ?? 999999999);
+            const maxDiaBal = Number(origBreakdown.diamondCreditAmount ?? 999999999);
+
+            const nextGoldBal = Math.min(maxGoldBal, roundTo2(Number(memo.goldCreditBalance || 0) + restoreGoldAmt));
+            let remNonGoldRestore = restoreNonGoldAmt;
+
+            const addDia = Math.min(Math.max(0, maxDiaBal - Number(memo.diamondCreditBalance || 0)), remNonGoldRestore);
+            const nextDiaBal = roundTo2(Number(memo.diamondCreditBalance || 0) + addDia);
+            remNonGoldRestore = roundTo2(remNonGoldRestore - addDia);
+
+            const addMaking = Math.min(Math.max(0, maxMakingBal - Number(memo.makingCreditBalance || 0)), remNonGoldRestore);
+            const nextMakingBal = roundTo2(Number(memo.makingCreditBalance || 0) + addMaking);
+            remNonGoldRestore = roundTo2(remNonGoldRestore - addMaking);
+
+            const addTax = Math.min(Math.max(0, maxTaxBal - Number(memo.taxCreditBalance || 0)), remNonGoldRestore);
+            const nextTaxBal = roundTo2(Number(memo.taxCreditBalance || 0) + addTax);
 
             await tx.creditMemo.update({
                 where: { id: memo.id },
@@ -2393,9 +2334,10 @@ const reverseCreditMemoRedemptionsForOrder = async (posOrderId, ratio = 1, exter
                     balance: nextBalance,
                     remainingGrams: nextRemGrams,
                     remainingPureGrams: nextRemPure,
-                    goldCreditBalance: roundTo2(Number(memo.goldCreditBalance || 0) + restoreGoldAmt),
-                    makingCreditBalance: roundTo2(Number(memo.makingCreditBalance || 0) + restoreNonGoldAmt),
-                    ...(updatedReturnMetadata ? { returnMetadata: updatedReturnMetadata } : {}),
+                    goldCreditBalance: nextGoldBal,
+                    diamondCreditBalance: nextDiaBal,
+                    makingCreditBalance: nextMakingBal,
+                    taxCreditBalance: nextTaxBal,
                     version: { increment: 1 },
                     status: nextBalance > 0 ? 'active' : memo.status
                 }

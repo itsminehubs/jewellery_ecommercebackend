@@ -483,7 +483,14 @@ function createMemoryDB() {
             }
         },
         creditMemo: {
-            findMany: async ({ where } = {}) => db.creditMemos.filter(m => matchWhere(m, where)),
+            findMany: async ({ where, orderBy } = {}) => {
+                const list = db.creditMemos.filter(m => matchWhere(m, where));
+                if (orderBy?.createdAt) {
+                    const dir = orderBy.createdAt === 'desc' ? -1 : 1;
+                    return [...list].sort((a, b) => dir * (new Date(a.createdAt) - new Date(b.createdAt)));
+                }
+                return list;
+            },
             findUnique: async ({ where }) => db.creditMemos.find(m => matchWhere(m, where)) || null,
             findFirst: async ({ where }) => {
                 const m = db.creditMemos.find(x => matchWhere(x, where));
@@ -568,6 +575,8 @@ function createMemoryDB() {
 
 // Intercept dependencies not present when node_modules is absent
 const { db, prismaMock } = createMemoryDB();
+const mockOtpStore = new Map();
+const mockCacheStore = new Map();
 const origLoad = Module._load;
 Module._load = function (request, parent, isMain) {
     if (request === '@prisma/client') {
@@ -577,7 +586,26 @@ Module._load = function (request, parent, isMain) {
         return prismaMock;
     }
     if (request === '../../config' || request.endsWith('/config')) {
-        return { cacheHelper: { get: async () => null, set: async () => {}, del: async () => {} } };
+        return {
+            cacheHelper: {
+                get: async (k) => mockCacheStore.get(k) ?? null,
+                set: async (k, v) => { mockCacheStore.set(k, v); },
+                del: async (k) => { mockCacheStore.delete(k); }
+            }
+        };
+    }
+    if (request.includes('otpService')) {
+        return {
+            generateAndStoreOTP: async (key) => {
+                const otp = '654321';
+                mockOtpStore.set(key, otp);
+                return otp;
+            },
+            verifyOTP: async (key, otp) => {
+                if (mockOtpStore.get(key) === String(otp).trim()) return true;
+                throw new Error('Invalid or expired OTP');
+            }
+        };
     }
     if (request.includes('auth.service')) {
         return {
@@ -728,7 +756,7 @@ test('Scenario 1 & 14: Cancelled Invoice, Wrong Customer, Expired >7 Days & Audi
         /different customer/
     );
 
-    // > 7 days rejected without manager override
+    // > 7 days rejected without Management OTP + reason
     await assert.rejects(
         () => salesReturnService.createReturn({
             idempotencyKey: 'idem-expired-no-mgr',
@@ -736,15 +764,42 @@ test('Scenario 1 & 14: Cancelled Invoice, Wrong Customer, Expired >7 Days & Audi
             orderId: 'pos-3',
             items: [{ orderItemId: 'poi-3' }]
         }, staffUser, 'CS-PUNE'),
-        /7-Day Return Window Expired/
+        /Exception reason is required|Management OTP/
     );
 
-    // > 7 days succeeds with valid Manager Override & creates Audit log
+    await assert.rejects(
+        () => salesReturnService.createReturn({
+            idempotencyKey: 'idem-expired-no-otp',
+            channel: 'POS',
+            orderId: 'pos-3',
+            overrideReason: 'VIP customer medical travel exception',
+            items: [{ orderItemId: 'poi-3' }]
+        }, staffUser, 'CS-PUNE'),
+        /Management OTP Authorization Required/
+    );
+
+    // Send Management OTP (to management phone) & reject wrong OTP
+    const otpReq = await salesReturnService.requestReturnManagementOtp({ orderId: 'pos-3', channel: 'POS' }, staffUser);
+    assert.ok(otpReq.otp);
+    await assert.rejects(
+        () => salesReturnService.createReturn({
+            idempotencyKey: 'idem-expired-bad-otp',
+            channel: 'POS',
+            orderId: 'pos-3',
+            overrideReason: 'VIP customer medical travel exception',
+            managementOtp: '000000',
+            items: [{ orderItemId: 'poi-3' }]
+        }, staffUser, 'CS-PUNE'),
+        /Invalid or expired Management OTP/
+    );
+
+    // > 7 days succeeds with valid Management OTP + optional Manager Override & creates Audit log
     const mgrRes = await salesReturnService.createReturn({
         idempotencyKey: 'idem-expired-with-mgr',
         channel: 'POS',
         orderId: 'pos-3',
         overrideReason: 'VIP customer medical travel exception',
+        managementOtp: otpReq.otp,
         managerOverride: { phoneOrEmail: 'mgr@test.com', password: 'MgrPass@123' },
         items: [{ orderItemId: 'poi-3', condition: 'GOOD' }]
     }, staffUser, 'CS-PUNE');
@@ -754,7 +809,7 @@ test('Scenario 1 & 14: Cancelled Invoice, Wrong Customer, Expired >7 Days & Audi
     assert.equal(mgrRes.salesReturn.goldCreditAmount, 68000); // Original Day-10 rate ₹6,800/g
 });
 
-test('Scenario 3 & 4: Day 7 Multi-Purity (14K + 18K + 22K), Partial Qty (1 of 3 then 2 of 3) WITHOUT 22K Normalization', async () => {
+test('Scenario 3 & 4: Day 7 Multi-Purity (14K + 18K + 22K), Partial Qty (1 of 3 then 2 of 3) WITH 22K Normalization & Gold Hold', async () => {
     // Return 14K + 18K + 1 of 3 qty of 22K on Day 7 boundary
     const part1 = await salesReturnService.createReturn({
         idempotencyKey: 'idem-multi-1',
@@ -769,10 +824,13 @@ test('Scenario 3 & 4: Day 7 Multi-Purity (14K + 18K + 22K), Partial Qty (1 of 3 
     }, staffUser, 'CS-PUNE');
 
     // 14K: 5*4500 = 22500 | 18K: 10*5800 = 58000 | 22K (1/3): 3*7100 = 21300 => total gold = 101800
+    // Normalized 22K hold: (5*14 + 10*18 + 3*22) / 22 = 316 / 22 = 14.3636g (22K) | Pure 24K = 13.1667g
     assert.equal(part1.salesReturn.goldCreditAmount, 101800);
     assert.equal(part1.creditMemo.isRateLocked, true);
-    // MUST NOT normalize 14K/18K to 22K; each purity stays independent!
-    assert.equal(part1.creditMemo.referencePurity, '14K+18K+22K');
+    assert.equal(part1.creditMemo.referencePurity, '22K');
+    assert.equal(part1.creditMemo.lockedGrams, 14.3637);
+    assert.equal(part1.creditMemo.lockedPureGrams, 13.1667);
+    assert.equal(part1.creditMemo.lockedGoldRate, 7087.31); // 101800 / 14.3637
     const buckets = part1.creditMemo.returnMetadata.purityBuckets;
     assert.equal(buckets.length, 3);
     assert.deepEqual(buckets.map(b => ({ purity: b.purity, grams: b.grams, rate: b.rate })), [
@@ -997,7 +1055,7 @@ test('Scenario 10 & 12: End-to-End POS Checkout with Return Credit Memo, Exchang
     assert.equal(exchangeReturn.salesReturn.totalCreditAmount, 95172);
 });
 
-test('Scenario 6 & 10: Gold + Diamond Ring (18K Gold + Diamond) Return & Redemption Without 22K Normalization', async () => {
+test('Scenario 6 & 10: Gold + Diamond Ring (18K Gold + Diamond) Return & Redemption WITH 22K Normalization (Same as Credit Memo)', async () => {
     // Return 18K Gold (4.850g @ ₹5,800/g = ₹28,130) + Diamond (0.750ct = ₹45,000) + Making (₹6,000) + GST (₹2,373.90) = ₹81,503.90
     const ringRet = await salesReturnService.createReturn({
         idempotencyKey: 'idem-18k-ring-return',
@@ -1013,20 +1071,20 @@ test('Scenario 6 & 10: Gold + Diamond Ring (18K Gold + Diamond) Return & Redempt
     assert.equal(ringRet.salesReturn.taxAdjustmentAmount, 2373.90);
     assert.equal(ringRet.salesReturn.totalCreditAmount, 81503.90);
 
-    // Must stay 18K (NOT normalized to 22K!)
+    // Normalized to 22K benchmark hold (same as ADVANCE Credit Memo):
+    // 4.850g of 18K -> 3.6375g pure 24K -> 3.9682g 22K @ ₹7,088.86/g (= ₹28,130.01)
     const ringMemo = ringRet.creditMemo;
-    assert.equal(ringMemo.referencePurity, '18K');
-    assert.equal(ringMemo.lockedGoldRate, 5800);
-    assert.equal(ringMemo.lockedGrams, 4.85);
+    assert.equal(ringMemo.referencePurity, '22K');
+    assert.equal(ringMemo.lockedPureGrams, 3.6375);
+    assert.equal(ringMemo.lockedGrams, 3.9682);
+    assert.equal(ringMemo.lockedGoldRate, 7088.86);
     assert.equal(ringMemo.goldCreditBalance, 28130);
     assert.equal(ringMemo.diamondCreditBalance, 45000);
     assert.equal(ringMemo.makingCreditBalance, 6000);
     assert.equal(ringMemo.taxCreditBalance, 2373.90);
 
-    // Now redeem against New 18K Gold (6.000g @ current ₹6,709/g) + Diamond (1.000ct @ ₹65,000) + Making (₹8,000) Ring:
-    // 4.850g locked @ ₹5,800 = ₹28,130; remaining 1.150g @ ₹6,709 = ₹7,715.35 => metal = ₹35,845.35
-    // Diamond = ₹65,000; Making = ₹8,000; Sub = ₹1,08,845.35; GST 3% = ₹3,265.36; Total = ₹1,12,110.71
-    // Credit Memo applies full ₹81,503.90 (both 18K rate-locked gold AND diamond+making+GST INR)!
+    // Redeem against New 18K Gold (6.000g @ current ₹6,709/g) + Diamond (1.000ct @ ₹65,000) + Making (₹8,000) Ring:
+    // Pure gold conversion deducts full 3.9682g 22K hold -> covers 4.850g 18K gold at ₹28,130 locked value!
     const newRingCart = await posOrderService.calculateCartPrice(
         [{ sku: 'SKU-NEW-18K-GD-RING', quantity: 1 }],
         'CS-PUNE',
@@ -1034,27 +1092,28 @@ test('Scenario 6 & 10: Gold + Diamond Ring (18K Gold + Diamond) Return & Redempt
         [ringMemo.memoId]
     );
 
-    assert.equal(newRingCart.items[0].calculatedPrice.rateLock.referencePurity, '18K');
-    assert.equal(newRingCart.items[0].calculatedPrice.rateLock.lockedRate, 5800);
-    assert.equal(newRingCart.items[0].calculatedPrice.rateLock.appliedProductGrams, 4.85);
+    assert.equal(newRingCart.items[0].calculatedPrice.rateLock.referencePurity, '22K');
+    assert.equal(newRingCart.items[0].calculatedPrice.rateLock.lockedRate, 7088.86);
+    assert.ok(Math.abs(newRingCart.items[0].calculatedPrice.rateLock.appliedProductGrams - 4.85) < 0.0001);
     assert.equal(newRingCart.items[0].calculatedPrice.diamondValue, 65000);
-    assert.equal(newRingCart.summary.goldLock.memos[0].consumedRefGrams, 4.85);
+    assert.equal(newRingCart.summary.goldLock.memos[0].consumedRefGrams, 3.9682);
     assert.equal(newRingCart.summary.goldLock.memos[0].consumedValue, 81503.90);
     assert.equal(newRingCart.summary.goldLock.memos[0].goldCreditUsed, 28130);
     assert.equal(newRingCart.summary.goldLock.memos[0].nonGoldCreditUsed, 53373.90);
 
-    // Also verify multi-purity memo (from CS-INV-002: 14K 5g @ ₹4,500 + 18K 10g @ ₹5,800 + 22K 3g @ ₹7,100)
-    // matches 18K directly at ₹5,800/g without 22K normalization!
-    const multiMemo = db.creditMemos.find(m => m.referencePurity === '14K+18K+22K');
+    // Also verify multi-purity memo (14K+18K+22K normalized into 14.3637g 22K @ ₹7,087.31/g)
+    // covers full 6.000g of new 18K ring via 24K pure-gold cross-purity deduction (6*18/22 = 4.9091g 22K deducted)!
+    const multiMemo = db.creditMemos.find(m => m.lockedGrams === 14.3637);
     const multiCart = await posOrderService.calculateCartPrice(
         [{ sku: 'SKU-NEW-18K-GD-RING', quantity: 1 }],
         'CS-PUNE',
         null,
         [multiMemo.memoId]
     );
-    assert.equal(multiCart.items[0].calculatedPrice.rateLock.referencePurity, '18K');
-    assert.equal(multiCart.items[0].calculatedPrice.rateLock.lockedRate, 5800);
+    assert.equal(multiCart.items[0].calculatedPrice.rateLock.referencePurity, '22K');
+    assert.equal(multiCart.items[0].calculatedPrice.rateLock.lockedRate, 7087.31);
     assert.equal(multiCart.items[0].calculatedPrice.rateLock.appliedProductGrams, 6);
+    assert.equal(multiCart.summary.goldLock.memos[0].consumedRefGrams, 4.9091);
 });
 
 test('Scenario 2 & 1: Market Gold Rate Drops Below Billing Rate + Cross-Branch Policy Blocking', async () => {
@@ -1517,4 +1576,145 @@ test('Scenario 10, 14 & 16: Credit Memo Redemption Guards (Over-Balance, Expired
     ], 'CS-PUNE');
     assert.ok(normalCart.summary.total > 0);
     assert.ok(normalCart.summary.gst > 0 || normalCart.summary.taxAmount > 0 || normalCart.summary.totalTax > 0);
+});
+
+test('Scenario 3, 10 & 16: Cross-Purity 22K Conversion (14K -> 22K & 22K -> 14K), Multi-Memo FIFO & Diamond Policy Block', async () => {
+    // 1. Seed a 14K-only return invoice (5g 14K @ ₹4,500/g = ₹22,500 + ₹2,000 making + ₹735 GST = ₹25,235)
+    db.posOrders.push({
+        id: 'pos-14k-only', orderNumber: 'CS-INV-14K', storeId: 'store-pune', customerId: 'cust-1', staffId: 'staff-1',
+        subTotal: 24500, taxTotal: 735, discountTotal: 0, grandTotal: 25235,
+        status: 'completed', notes: '', createdAt: new Date(Date.now() - 2 * 86400000), updatedAt: new Date()
+    });
+    db.posOrderItems.push({
+        id: 'poi-14k-only', posOrderId: 'pos-14k-only', productId: 'prod-14k', quantity: 1,
+        unitPrice: 25235, metalRate: 4500, discount: 0, taxAmount: 735, totalPrice: 25235,
+        metalType: 'Gold', purity: '14K', grossWeight: 5, netWeight: 5, stoneWeight: 0,
+        billingMetalRate: 4500, metalValue: 22500, diamondCarat: 0, diamondValue: 0, otherStoneValue: 0,
+        makingCharges: 2000, makingDiscount: 0, additionalCharges: 0, invoiceDiscountShare: 0, gstRate: 3,
+        returnedQty: 0, returnedWeight: 0, returnedDiamondCarat: 0, pricingSnapshot: {}
+    });
+
+    const ret14k = await salesReturnService.createReturn({
+        idempotencyKey: 'idem-ret-14k-upward',
+        channel: 'POS',
+        orderId: 'pos-14k-only',
+        approveInspectionNow: true,
+        items: [{ orderItemId: 'poi-14k-only', returnMode: 'FULL' }]
+    }, staffUser, 'CS-PUNE');
+
+    // 5g of 14K = 5 * 14 / 22 = 3.1818g of 22K (2.9167g Pure 24K) @ ₹7,071.47/g
+    assert.equal(ret14k.creditMemo.referencePurity, '22K');
+    assert.equal(ret14k.creditMemo.lockedPureGrams, 2.9167);
+    assert.equal(ret14k.creditMemo.lockedGrams, 3.1819);
+
+    // Redeem 14K-normalized Credit Memo upward on a 22K necklace (12g @ market ₹8,200/g)
+    const cart22k = await posOrderService.calculateCartPrice(
+        [{ sku: 'SKU-NEW-22K', quantity: 1 }],
+        'CS-PUNE',
+        null,
+        [ret14k.creditMemo.memoId]
+    );
+    assert.equal(cart22k.items[0].calculatedPrice.rateLock.referencePurity, '22K');
+    assert.equal(cart22k.summary.goldLock.memos[0].consumedRefGrams, 3.1819);
+    assert.equal(cart22k.summary.goldLock.memos[0].consumedValue, 25235);
+
+    // 2. Redeem 22K-locked memo downward on a 14K pendant (5g 14K needs 5*14/22 = 3.1818g of 22K hold!)
+    const cart14k = await posOrderService.calculateCartPrice(
+        [{ productId: 'prod-14k', quantity: 1 }],
+        'CS-PUNE',
+        null,
+        [ret14k.creditMemo.memoId]
+    );
+    assert.ok(Math.abs(cart14k.summary.goldLock.memos[0].consumedRefGrams - 3.1818) < 0.0005);
+
+    // 3. Multi-memo FIFO: combine an older ADVANCE memo + newer SALES_RETURN memo together on 12g 22K necklace
+    const fifoAdv = {
+        id: 'cm-fifo-adv', memoId: 'CS-CM-FIFO-ADV', customerId: 'cust-1', storeId: 'store-pune',
+        memoCategory: 'ADVANCE', status: 'active', balance: 35000, originalAmount: 35000,
+        isRateLocked: true, referencePurity: '22K', lockedGoldRate: 7000,
+        lockedGrams: 5.0, remainingGrams: 5.0, lockedPureGrams: 4.5833, remainingPureGrams: 4.5833,
+        createdAt: new Date(Date.now() - 5 * 86400000)
+    };
+    db.creditMemos.push(fifoAdv);
+    const fifoCart = await posOrderService.calculateCartPrice(
+        [{ sku: 'SKU-NEW-22K', quantity: 1 }],
+        'CS-PUNE',
+        null,
+        ['CS-CM-FIFO-ADV', ret14k.creditMemo.memoId]
+    );
+    assert.equal(fifoCart.summary.goldLock.memos.length, 2);
+    assert.equal(fifoCart.summary.goldLock.memos[0].memoId, 'CS-CM-FIFO-ADV');
+    assert.equal(fifoCart.summary.goldLock.memos[0].consumedRefGrams, 5);
+    assert.equal(fifoCart.summary.goldLock.memos[1].consumedRefGrams, 3.1819);
+
+    // 4. Policy guard: Gold Return memo with redeemableOnDiamond=false cannot pay for Diamond-only ring
+    ret14k.creditMemo.redeemableOnDiamond = false;
+    const diaBlockedCart = await posOrderService.calculateCartPrice(
+        [{ sku: 'SKU-NEW-DIA', quantity: 1 }],
+        'CS-PUNE',
+        null,
+        [ret14k.creditMemo.memoId]
+    );
+    assert.equal(diaBlockedCart.summary.goldLock.memos[0].consumedValue, 0);
+});
+
+test('Scenario 7, 11 & 14: Pre-Verified Management OTP Flow, Invoice Discounts + Additional Charges + QC Mismatch Routing', async () => {
+    // Seed invoice 17 with invoice-level discount + precious stones + additionalCharges, purchased 9 days ago
+    db.posOrders.push({
+        id: 'pos-17', orderNumber: 'CS-INV-017', storeId: 'store-pune', customerId: 'cust-1', staffId: 'staff-1',
+        subTotal: 100000, taxTotal: 2700, discountTotal: 10000, grandTotal: 92700,
+        status: 'completed', notes: '', createdAt: new Date(Date.now() - 9 * 86400000), updatedAt: new Date()
+    });
+    db.posOrderItems.push({
+        id: 'poi-17', posOrderId: 'pos-17', productId: 'prod-mix', quantity: 1,
+        unitPrice: 92700, metalRate: 6000, discount: 2000, taxAmount: 2700, totalPrice: 92700,
+        metalType: 'Gold', purity: '18K', grossWeight: 10.5, netWeight: 10, stoneWeight: 0.5,
+        billingMetalRate: 6000, metalValue: 60000, diamondCarat: 0.5, diamondValue: 25000, otherStoneValue: 3000,
+        makingCharges: 10000, makingDiscount: 2000, additionalCharges: 2000, invoiceDiscountShare: 10000, gstRate: 3,
+        returnedQty: 0, returnedWeight: 0, returnedDiamondCarat: 0, pricingSnapshot: {}
+    });
+
+    // Step 1: Request & verify Management OTP upfront (no password credentials required when Management OTP is verified!)
+    const sent = await salesReturnService.requestReturnManagementOtp({ orderId: 'pos-17', channel: 'POS' }, staffUser);
+    const verified = await salesReturnService.verifyReturnManagementOtp({ orderId: 'pos-17', channel: 'POS', otp: sent.otp }, staffUser);
+    assert.equal(verified.verified, true);
+
+    // Step 2: Create return with BARCODE_MISMATCH + QUARANTINED QC disposition using pre-verified cache
+    const ret17 = await salesReturnService.createReturn({
+        idempotencyKey: 'idem-17-preverified',
+        channel: 'POS',
+        orderId: 'pos-17',
+        overrideReason: 'Pre-verified via Management OTP',
+        approveInspectionNow: false,
+        items: [{
+            orderItemId: 'poi-17',
+            returnMode: 'FULL',
+            condition: 'BARCODE_MISMATCH',
+            inspectedBarcode: 'WRONG-TAG-999',
+            requestedDisposition: 'QUARANTINED'
+        }]
+    }, staffUser, 'CS-PUNE');
+
+    assert.equal(ret17.salesReturn.isExceptionOverride, true);
+    assert.equal(ret17.salesReturn.discountReversed, 10000);
+    assert.equal(ret17.salesReturn.additionalCreditAmount, 2000);
+    assert.equal(ret17.salesReturn.items[0].condition, 'BARCODE_MISMATCH');
+    assert.equal(ret17.salesReturn.items[0].inspectionStatus, 'QUARANTINED');
+
+    // Step 3: Later QC routes same item to SENT_FOR_REPAIR -> creates Repair voucher automatically
+    const repaired = await salesReturnService.inspectReturn(ret17.salesReturn.id, {
+        items: [{
+            returnItemId: ret17.salesReturn.items[0].id,
+            inspectionStatus: 'SENT_FOR_REPAIR',
+            condition: 'DAMAGED',
+            inspectionNotes: 'Re-prong setting required'
+        }]
+    }, staffUser);
+    assert.equal(repaired.status, 'APPROVED');
+    assert.ok(db.repairs.length >= 1);
+
+    // Step 4: Verify lookup by return ID returns complete traceable details
+    const fetched = await salesReturnService.getReturnById(ret17.salesReturn.id);
+    assert.equal(fetched.id, ret17.salesReturn.id);
+    assert.equal(fetched.creditMemo.memoId, ret17.creditMemo.memoId);
 });
